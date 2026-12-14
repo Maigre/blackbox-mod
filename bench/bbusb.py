@@ -15,7 +15,8 @@ never part of a feat/* branch or a PR.
                                         with SECONDS, sampled while you turn: each change, then the speeds seen
   bbusb.py fit                          Fit per pad: the row as taken, fitted or not, Auto's beats, the pad's step
                                         fields (+0x1f0 rate, +0x204, +0x208, +0x210, +0x230), and its Loop Fade
-  bbusb.py record SECONDS FILE.wav      capture the 6 USB channels (arecord)
+  bbusb.py record SECONDS FILE.wav      capture the 6 USB channels (arecord); keep other requests sparse meanwhile:
+                                        a burst of peeks or mailbox reads ends the take with an I/O error (14/12)
   bbusb.py offsets FILE.wav [A B]       onset offsets between channel A and B (default 0 = Out1 L, 2 = Out2 L)
   bbusb.py shift BASE.wav NEW.wav [BPM] how far Out 1 moved between two takes, aligned on the metronome (Out 2)
   bbusb.py note NOTE [VEL]              send a note on (then off 100 ms later) on the Global In channel (amidi)
