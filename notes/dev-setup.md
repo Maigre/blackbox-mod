@@ -42,7 +42,15 @@ project outside the clone so a fresh checkout or a loop worktree can reuse it:
 export JAVA_HOME=/srv/dev/toolchains/jdk-21 GHIDRA_INSTALL_DIR=/srv/dev/toolchains/ghidra_12.1.4_PUBLIC GHIDRA_PROJ=/srv/dev/firmware/ghidra
 mkdir -p "$GHIDRA_PROJ" && /srv/dev/venvs/bb/bin/python ghidra/import.py       # once: import + auto-analysis, 2,577 functions
 /srv/dev/venvs/bb/bin/python ghidra/gq.py callers 0x0808c158                    # then any gq.py query
+/srv/dev/venvs/bb/bin/python ghidra/stock_types.py apply "$GHIDRA_PROJ" /srv/dev/firmware/ghidra-typed   # a typed copy
 ```
+
+`ghidra/stock_types.py` declares the stock objects `notes/re` maps (the class-B pad, its segments and layers, the
+class-H sibling, the engine, the app's pad cells and their stores, the knob) as Ghidra types, names the functions the
+notes name, and types their parameters; a field only read, never run, is named `inf_…`. It writes a **copy** and never
+touches the project it reads. `stock_types.py check "$GHIDRA_PROJ"` types a temp copy and decompiles the segment start
+(H1), the segment reader (H2) and the full re-post, which must show the field names; `test_stock_types.py` (in the
+check) holds the tables to their rules without Ghidra. Point `GHIDRA_PROJ` at the typed copy to query it with `gq.py`.
 
 (dev37 has no system Java; `jdk-21` is a Temurin 21 tarball. mgr-ran's system Java 21/25 are runtimes without
 `javac`, which Ghidra's launcher refuses, so mgr-ran uses a Temurin 21 tarball too: `/srv/dev/toolchains/jdk-21.0.12.1+1`.)
