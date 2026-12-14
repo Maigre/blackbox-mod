@@ -769,6 +769,8 @@ class FakeFs:
     def __init__(self, k):
         self.k, e = k, k.e
         self.files, self.open, self.dirs, self.calls = {}, {}, {}, []
+        self.fail_whole = None                     # from this byte on, a read of a whole sector or more fails with
+                                                   # FR_DISK_ERR (1), as every get did on the unit 14/12 (blackbox#t-072)
         for a, fn in ((0x08086534, self.f_open), (0x08086866, self.f_read), (0x08086A06, self.f_write),
                       (0x08086D76, self.f_close), (0x08086D96, self.f_lseek), (0x0808724A, self.f_stat),
                       (0x080870F6, self.f_opendir), (0x080871A0, self.f_readdir), (0x0808718C, self.f_closedir),
@@ -808,6 +810,8 @@ class FakeFs:
         name, pos, mode = self.open[fp]
         if not mode & 1:
             return FR_DENIED
+        if self.fail_whole is not None and pos >= self.fail_whole and n >= 512:
+            return 1
         data = bytes(self.files[name][pos:pos + n])
         self.k.e.uc.mem_write(buf, data)
         self.k.e.w32(got, len(data))
@@ -1252,11 +1256,28 @@ with tempfile.TemporaryDirectory() as tmp:
         again = None
     except bbkit.KitError as e_:
         again = (e_.result, e_.r[0], str(e_))
-    n2, size, _ = bbkit.get("K/IT.BIN", dst)
+    n2, size, _, fb = bbkit.get("K/IT.BIN", dst)
     back = open(dst, "rb").read()
+    # 14/12 on the unit: every whole-sector read a disk error. The client closes, opens again, seeks back and reads
+    # on in pieces under a sector (FatFs's window), and says where it fell back; --small reads so from the start.
+    k.fs.fail_whole = 4096
+    k.fs.calls.clear()
+    n3, size3, _, fb3 = bbkit.get("K/IT.BIN", dst)
+    back3 = open(dst, "rb").read()
+    seq3 = [c[0] for c in k.fs.calls]
+    k.fs.calls.clear()
+    n4, _, _, fb4 = bbkit.get("K/IT.BIN", dst, small=True)
+    back4, reads4 = open(dst, "rb").read(), [c[3] for c in k.fs.calls if c[0] == "read"]
+    k.fs.fail_whole = None
 check(f"bbkit.py put then get: 9 000 bytes in three chunks onto the card and back the same; a second put of it refused "
       f"({again})", stored == payload and back == payload and n == n2 == size == 9000 and again and again[:2] == (-6, 8)
-      and "exists" in again[2], (len(stored), len(back), again))
+      and "exists" in again[2] and fb is None, (len(stored), len(back), again, fb))
+check(f"bbkit.py get on a card whose whole-sector reads fail (14/12): the file back the same in pieces under a sector, "
+      f"after a close, an open and a seek, the fallback named ({fb3}); --small never asks a whole sector",
+      back3 == payload and n3 == size3 == 9000 and fb3 and fb3[0] == 4096
+      and seq3[:6] == ["open", "read", "read", "close", "open", "lseek"]
+      and seq3[-1] == "close" and seq3.count("close") == 2 and back4 == payload and n4 == 9000 and fb4 is None
+      and reads4 and max(reads4) < 512, (len(back3), fb3, seq3[:7], len(back4), fb4))
 k.fs.files.update({"B.WAV": bytearray(5004), "C3": bytearray(2)})
 listing = bbkit.ls("")
 check(f"bbkit.py ls: the root's names and sizes ({listing})", ("B.WAV", 5004, 0x20) in listing and ("C3", 2, 0x20) in listing

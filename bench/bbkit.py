@@ -17,7 +17,9 @@ Fork-only tool, like bench/bbusb.py, whose peek and poke it uses.
   bbkit.py preset NAME                   load it, as the PSET screen's Load does (then the Pads screen)
   bbkit.py ls [PATH]                     a folder of the card ("" = the root)
   bbkit.py stat PATH                     size, attributes, date of a file
-  bbkit.py get PATH [LOCAL]              copy a file off the card
+  bbkit.py get PATH [LOCAL] [--small]    copy a file off the card. A whole-sector read that fails with a disk error
+                                         (14/12, every file) goes on in pieces under a sector, through FatFs's
+                                         window as ls does, and says so; --small reads that way from the start
   bbkit.py put LOCAL [PATH] [--replace]  copy a file onto the card; never replaces one unless --replace
   bbkit.py rm PATH                       delete a file on the card
   bbkit.py restart                       a clean reset, once stock is idle on the card and nothing plays or records;
@@ -41,6 +43,15 @@ BLOCK_PTR, BLOCK_CHECK, PRISM_KEY = 0x38800F70, 0x38800F74, 0x5052534D
 BOOTS = 0x38800FE0               # fault.c's boot count: the epoch every request carries
 MBOX, DATA = 0xC000, 0x95910     # in the block: the mailbox; the kit's data area (a dev build's, at the tail's end)
 NAME, CHUNK, CHUNK_BYTES = 0x200, 0x400, 4096
+# A card job's wait outlasts stock's own: its SD read waits 5 s for the card's end of transfer (SD_read 0x080459e8:
+# osMessageGet 5000, then the card state 5000), so with the client's 5 s the two raced - a transfer that never ended came
+# back as « FatFs error 1 » or as « no answer » by chance, and on « no answer » get's close went into the box while the
+# card task was still inside the read.
+CARD_WAIT = 12.0
+# A read under one sector never reaches the card's DMA into the chunk: FatFs reads the sector into its own window
+# (fs->win, the path ls takes) and copies the bytes. A whole-sector read goes by SDMMC1's IDMA straight into the chunk
+# in SDRAM (f_read 0x08086866 -> disk_read 0x08084118 -> SD_read -> HAL_SD_ReadBlocks_DMA 0x0807fef0).
+SMALL_BYTES = 511
 RESULTS = {0: "done", -1: "no such job (a build without it?)", -2: "stale: asked before the unit's last reset",
            -3: "bad argument", -4: "stock would not take it now", -5: "not found", -6: "FatFs error",
            -7: "wrong state (no file open, one open already, no touch down, one down already)",
@@ -61,14 +72,14 @@ def unit_xy(x, y):
 
 
 class KitError(Exception):
-    def __init__(self, result, r):
+    def __init__(self, result, r, where=""):
         self.result, self.r = result, r
         why = RESULTS.get(result, str(result))
         if result == -4 and r[0] in BUSY:
             why += f": {BUSY[r[0]]}"
         if result == -6:
             why += f" {r[0]} ({FATFS.get(r[0], '?')})"
-        super().__init__(why)
+        super().__init__(why + where)
 
 
 def block():
@@ -194,39 +205,64 @@ def ls(path=""):
             return out
 
 
-def get(path, local):
+def get(path, local, small=False):
+    """(bytes got, the file's size, seconds, fallback): fallback is None, or (the byte, the seconds) where a whole-sector
+    read failed with a disk error and the rest came in pieces under a sector. FatFs keeps a read's error in the file
+    (fp->err: every later read answers it), so the fallback closes, opens again and seeks back first."""
     base = block()
-    put_name(base, path)
-    size = job(0x40, 0, base=base)
-    size = size[0] & 0xFFFFFFFF | (size[1] & 0xFFFFFFFF) << 32
-    got, t0 = bytearray(), time.time()
+    state = {"open": False}
+
+    def open_at(at):
+        put_name(base, path)
+        r = job(0x40, 0, timeout=CARD_WAIT, base=base)
+        state["open"] = True
+        if at:
+            job(0x43, at, 0, timeout=CARD_WAIT, base=base)
+        return r[0] & 0xFFFFFFFF | (r[1] & 0xFFFFFFFF) << 32
+
+    size = open_at(0)
+    step = SMALL_BYTES if small else CHUNK_BYTES
+    got, t0, fallback = bytearray(), time.time(), None
     try:
         while True:
-            n = job(0x41, CHUNK_BYTES, base=base)[0]
+            t1 = time.time()
+            try:
+                n = job(0x41, step, timeout=CARD_WAIT, base=base)[0]
+            except KitError as e:
+                where = f", reading {step} B at byte {len(got)} of {size}, {time.time() - t1:.1f} s after the ask"
+                if e.result != -6 or e.r[0] != 1 or step == SMALL_BYTES:
+                    raise KitError(e.result, e.r, where) from None
+                fallback = (len(got), time.time() - t1)
+                state["open"] = False
+                job(0x44, timeout=CARD_WAIT, base=base)
+                open_at(len(got))
+                step = SMALL_BYTES
+                continue
             if n:
                 got += bbusb.peek(base + DATA + CHUNK, n)
-            if n < CHUNK_BYTES:
+            if n < step:
                 break
     finally:
-        job(0x44, base=base)
+        if state["open"]:
+            job(0x44, timeout=CARD_WAIT, base=base)
     open(local, "wb").write(got)
-    return len(got), size, time.time() - t0
+    return len(got), size, time.time() - t0, fallback
 
 
 def put(local, path, replace=False):
     data = open(local, "rb").read()
     base = block()
     put_name(base, path)
-    job(0x40, 2 if replace else 1, base=base)
+    job(0x40, 2 if replace else 1, timeout=CARD_WAIT, base=base)
     t0 = time.time()
     try:
         for at in range(0, len(data), CHUNK_BYTES):
             piece = data[at:at + CHUNK_BYTES]
             write(base + DATA + CHUNK, piece)
-            if job(0x42, len(piece), base=base)[0] != len(piece):
+            if job(0x42, len(piece), timeout=CARD_WAIT, base=base)[0] != len(piece):
                 sys.exit(f"the card took less than {len(piece)} bytes at {at} (full?)")
     finally:
-        job(0x44, base=base)
+        job(0x44, timeout=CARD_WAIT, base=base)
     return len(data), time.time() - t0
 
 
@@ -292,9 +328,15 @@ def main(argv):
             print(f"{args[0]}: {lo & 0xFFFFFFFF | (hi & 0xFFFFFFFF) << 32} B, attributes {attr:#x}, "
                   f"{1980 + (d >> 9)}-{d >> 5 & 15:02}-{d & 31:02} {t >> 11:02}:{t >> 5 & 63:02}:{(t & 31) * 2:02}")
         elif cmd == "get":
-            local = args[1] if len(args) > 1 else os.path.basename(args[0].replace("\\", "/"))
-            n, size, secs = get(args[0], local)
-            print(f"{args[0]} -> {local}: {n} of {size} B in {secs:.1f} s")
+            rest = [a for a in args if a != "--small"]
+            local = rest[1] if len(rest) > 1 else os.path.basename(rest[0].replace("\\", "/"))
+            n, size, secs, fallback = get(rest[0], local, small="--small" in args)
+            print(f"{rest[0]} -> {local}: {n} of {size} B in {secs:.1f} s"
+                  + (" (in pieces under a sector: --small)" if "--small" in args else ""))
+            if fallback:
+                print(f"  a whole-sector read failed at byte {fallback[0]} with a disk error, {fallback[1]:.1f} s after "
+                      f"the ask ({'stock gave up waiting for the transfer' if fallback[1] > 4.5 else 'at once'}): the "
+                      f"rest came in pieces under a sector, through FatFs's window", file=sys.stderr)
         elif cmd == "put":
             rest = [a for a in args if a != "--replace"]
             path = rest[1] if len(rest) > 1 else os.path.basename(rest[0])
