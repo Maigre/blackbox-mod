@@ -336,7 +336,8 @@ Stock leaves all four knobs blank in Clip mode and draws no loop bracket.
   2 both draws are stock's, bit for bit.
 - **Region Move (`TL Knob:` Move, hub #t-042).** TL reads `Mov` and still shows Loop Start, but each turn moves Loop
   Start and Loop End by the same amount: the region slides through the file with its length kept. TL's range is 0 …
-  the file's length − the region's, the view goes to Loop Start, and TR is unchanged. With no region (the bracket off)
+  the file's length − the region's, the view goes to Loop Start and holds there with no playhead line, as after a Loop
+  Start turn (hub #t-068: it kept following the playhead), and TR is unchanged. With no region (the bracket off)
   TL does not turn. A playing pad hears the move at its next pass, as a TL or TR turn; under Fit the rate stays. The
   row is per pad and saved; Loop Start is the default, which is TL as before.
 - **The white bracket.** It shows the loop Region plays, using the engine's own rule, as soon as you turn. A playing

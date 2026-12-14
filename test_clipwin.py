@@ -5424,12 +5424,18 @@ check("  ...a load with no Sync set inside it sends nothing: the pad plays on th
 # TL Knob: Move (0x154, hub blackbox#t-042, notes/re/x5): on a Clip pad's Waveform TL still sets Loop Start, ranged 0 ..
 # file - (Loop End - Loop Start), and Loop End follows it by the same amount. The view's forward (slice_forward ->
 # clipwin_move) posts the pair itself, the edge ahead first (SetCellParam clamps neither, x5 (a)); the app stores each
-# and posts its own 0x66 (done here one refresh per post, as the app does it); the view ends on Loop Start (x5 (b)).
+# and posts its own 0x66, and both are stored inside the knob event, before either refresh runs (x5 x2: done here so,
+# both stored, then one refresh per post). Each refresh then finds both edges moved (cw_bracket -1, as « both ends
+# stored at once » in 12), so clipwin_move takes the view to Loop Start itself, and it holds there as after a Loop
+# Start turn (hub blackbox#t-068: one refresh per post, as this rig did until then, hid that the unit's view kept
+# following the playhead).
 def mv_run(vals, counts, mode=1, marks=None):
     """the Screen opened on CLIP12 + vals; one TL turn per entry of counts. Returns (the screen, per turn: (the knob's
-    forwards, the pair stored after it, every frame the view was sent to)); marks, when given, gets cw_bank's moving[]
-    as each post to the app found it"""
+    forwards, the pair stored after it, every frame the view was sent to, from the knob event to the last refresh));
+    the screen's `held` gets, per turn, the view's (anchor frame, follow mode, count) after it; marks, when given, gets
+    cw_bank's moving[] as each post to the app found it"""
     sc = Screen()
+    sc.held = []
     shows = []
     sc.m.uc.hook_add(UC_HOOK_CODE, lambda *a: shows.append(sc.m.arg(1)), begin=0x080C6E68, end=0x080C6E68)
     if marks is not None:
@@ -5441,6 +5447,7 @@ def mv_run(vals, counts, mode=1, marks=None):
         t += 5_000
         sc.m.w32(GUI_MS, t)
         sc.posts.clear()
+        shows.clear()
         sc.msg(0x080A6D28, 0x32, 0, c)
         own, fwd = list(sc.posts), []
         for p_ in own:
@@ -5448,11 +5455,12 @@ def mv_run(vals, counts, mode=1, marks=None):
             sc.m.uc.mem_write(VMSG, struct.pack("<HHIHHiiI", p_[0], 0, 0x080CFBA4, 0, 0, p_[1], p_[2], 0))
             sc.m.call(0x080A66DC, VIEW, VMSG, count=50_000_000)
             fwd += sc.posts
-        shows.clear()
-        for p_ in fwd:
-            if p_[0] == 0x6E:
-                sc.stored(**{f"_{p_[1]:x}": p_[2]})
+        pairs = [p_ for p_ in fwd if p_[0] == 0x6E]
+        sc.vals.update({r: v for _, r, v in pairs})
+        for _ in pairs:
+            sc.msg(0x080A6D28, 0x66)
         out.append(([(r, v) for _, r, v in fwd], (sc.vals[0x91], sc.vals[0x92]), list(shows)))
+        sc.held.append(follow(sc))
     return sc, out
 
 
@@ -5464,18 +5472,41 @@ check("Move: TL keeps Loop Start (0x91), named 'Mov', ranged 0 .. 192 000 - 48 0
       and mv_names[-1:] == ["Mov"], (k_, mv_names))
 (f1, p1, v1), (f2, p2, v2) = mv_out
 check("  ...a turn forward posts Loop End first, then Loop Start, by the same amount: the pair between them is a valid, "
-      f"longer region; the length stays 48 000 and the view ends on the new Loop Start ({f1}, views {v1})",
+      f"longer region; the length stays 48 000 and the view goes once, to the new Loop Start, and holds there as after "
+      f"a Loop Start turn ({f1}, views {v1}, held {mv.held[0]})",
       [r for r, _ in f1] == [0x92, 0x91] and f1[0][1] - 72000 == f1[1][1] - 24000 > 0 and p1[1] - p1[0] == 48000
-      and v1[-1:] == [p1[0]], (f1, p1, v1))
-check(f"  ...a turn back posts Loop Start first, then Loop End; the length kept, the view on Loop Start ({f2}, views {v2})",
+      and v1 == [p1[0]] and mv.held[0] == (p1[0], 2, 300), (f1, p1, v1, mv.held))
+check(f"  ...a turn back posts Loop Start first, then Loop End; the length kept, the view on Loop Start, held ({f2}, "
+      f"views {v2}, held {mv.held[1]})",
       [r for r, _ in f2] == [0x91, 0x92] and f2[1][1] - p1[1] == f2[0][1] - p1[0] < 0 and p2[1] - p2[0] == 48000
-      and v2 == [p2[0], p2[0]] and mv.wave()["on"] == 1 and (mv.wave()["ls"], mv.wave()["le"]) == p2, (f2, p2, v2))
+      and v2 == [p2[0]] and mv.held[1] == (p2[0], 2, 300) and mv.wave()["on"] == 1
+      and (mv.wave()["ls"], mv.wave()["le"]) == p2, (f2, p2, v2, mv.held))
 ls_, ls_out = mv_run({}, (+2000, -3600))
 k_ = ls_.knob("TL")
 check("TL Knob: Loop Start (the default) is the knob as before: 'LpS', ranged 0 .. Loop End, one post of Loop Start a "
       "turn, the view on the edge it moved", (k_["lo"], k_["hi"]) == (0, ls_out[-1][1][1])
       and [x for a, x in ls_.texts if a == KN12["TL"] + 0x44][-1:] == ["LpS"]
       and all([r for r, _ in f] == [0x91] and v == [p[0]] for f, p, v in ls_out) and ls_out[-1][1][1] == 72000, ls_out)
+# ...and the playhead line goes for that hold, as after a Loop Start turn (clipwin_line, 12's line test), then comes back
+mh = Screen()
+mh.open({**CLIP12, P_TLKNOB: 1})
+mh.m.uc.mem_write(WV + 0x1E0, b"\x01")
+tick(mh, 150000)
+mh_follow = line(mh), mh.m.r32(WV + 0x240) - mh.m.r32(WV + 0x4)
+_, f_mh = mh.turn(0, 2000, t=50_000)
+mh_ls = mh.vals[0x91]
+tick(mh, 151000)
+mh_hold = line(mh), follow(mh)
+tick(mh, 151000, 298)
+mh_still = line(mh), follow(mh)[:2]
+tick(mh, 152000)
+mh_after = line(mh), follow(mh)[:2]
+check(f"  ...a Move turn while the view follows the playhead at 150 000 (the region slid to Loop Start {mh_ls}): the line "
+      f"on the anchor before ({mh_follow}), out of the box while the view holds on Loop Start ({mh_hold}), still for the "
+      f"hold's 299th tick ({mh_still}); then back on the anchor, the view on the playhead ({mh_after})",
+      [r for _, r, _ in f_mh] == [0x92, 0x91] and mh_ls > 24000 and mh_follow[0] == mh_follow[1] >= 0
+      and mh_hold[0] < 0 and mh_hold[1][:2] == (mh_ls, 2) and mh_still == (mh_hold[0], (mh_ls, 2))
+      and mh_after == (mh_follow[0], (152000, 1)), (f_mh, mh_follow, mh_hold, mh_still, mh_after))
 fl, fl_out = mv_run({P_TLKNOB: 1, P_REGION: 1}, (+2000, -3600))
 k_ = fl.knob("TL")
 check("Move with no region (Region File, the bracket off): TL does not turn (its range is Loop Start alone) and nothing is "

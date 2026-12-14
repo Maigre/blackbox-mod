@@ -589,7 +589,9 @@ static void clip_view(uint8_t *view, int step, int was)
         if (*(int32_t *)(k + KNOB_STEP0 + STEPPER_INDEX) + *(int32_t *)(k + KNOB_STEP0 + STEPPER_START) != v)
             fw_revalue((int)id, v, k);
     }
-    /* A move's two refreshes each move one edge: in Move the view goes to Loop Start both times (x5 (b)) */
+    /* Move: clipwin_move takes the view to Loop Start itself. Its two posts are stored before either refresh runs (x5
+       x2), so on the unit each refresh finds both edges moved (or none) and cw_bracket gives -1; a refresh that found
+       one edge moved would still be half a move, and goes to Loop Start too. */
     if (!step && edge >= 0)
         fw_wave_show(wave, move ? ls : edge);
 }
@@ -631,7 +633,10 @@ void clipwin_wave(uint8_t *wave, const void *slices)
    the two posts is a valid, longer region. The message is posted, then changed and posted again: stock's post copies
    it. With no region (the bracket off, as without bank 2) the turn is dropped; clip_view gives TL no range then. The
    pad is marked moving in the bank across the two posts: each reaches the engine as it is posted, and an audio tick
-   (Realtime, over this GUI task) can fall between them (x5 3); a wrap in it keeps the region the pad has (adopt). */
+   (Realtime, over this GUI task) can fall between them (x5 3); a wrap in it keeps the region the pad has (adopt).
+   Then the view goes to the new Loop Start and holds there, with no playhead line, as after a Loop Start turn (hub
+   blackbox#t-068, Thomas at the bench 14/12: it kept following the playhead): the app stores both posts inside this
+   knob event, so the refreshes that follow find both edges moved and leave the view where it is (clip_view). */
 #define VMSG_PARAM  0x6e
 #define VMSG_ROW    0x0c
 #define VMSG_VALUE  0x10
@@ -665,6 +670,7 @@ int clipwin_move(uint8_t *view, uint8_t *msg)
     }
     if (b)
         b->moving[q] = 0;
+    fw_wave_show(view + VIEW_WAVE, to);
     return 1;
 }
 
