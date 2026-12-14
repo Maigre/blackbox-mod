@@ -1,4 +1,5 @@
-"""Typed reads of the stock 3.1.9 clip player: the objects notes/re maps, as named Ghidra types, and its functions by name.
+"""Typed reads of the stock 3.1.9 clip player: the objects notes/re maps, as named Ghidra types, and its functions by name;
+its tasks and RTOS queues (notes/re/x8).
 
   stock_types.py apply SRC DST [NAME]  copy the analysed project SRC/NAME to the new folder DST, then type and name it
   stock_types.py check SRC [NAME]      the same into a temp folder, then decompile the hook-site functions and look for
@@ -206,6 +207,24 @@ STRUCTS = {
         (0x28D78, "i64", "pos_cache", "✓ a2 §The clock in a block: fw_position after the advance"),
         (0x28D8C, "ptr", "recorder", "✓ a2 §The clock in a block: block method at vtable +0xC"),
     ]),
+    "os_thread_def": (0x14, [               # CMSIS-RTOS v1 osThreadDef_t (x8): main's table, USBH_Init's
+        (0x00, "ptr", "name", "✓ test_tasks: xTaskCreate's name"),
+        (0x04, "ptr", "entry", "✓ test_tasks: xTaskCreate's entry"),
+        (0x08, "i32", "priority", "✓ test_tasks: osPriority, read as i16; FreeRTOS gets it + 3, 0x84 gives 0"),
+        (0x0C, "u32", "inf_instances", "x8: the v1 layout; osThreadCreate never reads it"),
+        (0x10, "u32", "stack_words", "✓ test_tasks: its low half is xTaskCreate's depth, in 32-bit words"),
+    ]),
+    "os_messageq_def": (0x8, [              # CMSIS-RTOS v1 osMessageQDef_t (x8): the SD driver's
+        (0x0, "u32", "length", "✓ test_tasks: xQueueGenericCreate's length"),
+        (0x4, "u32", "item_size", "✓ test_tasks: xQueueGenericCreate's item size"),
+    ]),
+}
+
+# address -> (type, label, proof): stock's own constant data, typed and named in place (x8)
+DATA = {
+    0x080CFBB0: ("os_thread_def[3]", "fw_task_defs", "✓ test_tasks: defaultTask, audioTask, pcmStreamer"),
+    0x080EAF08: ("os_thread_def", "fw_usbh_thread_def", "✓ test_tasks: USBH_Thread"),
+    0x080CFC30: ("os_messageq_def", "fw_sd_queue_def", "✓ test_tasks: 10 x 2 B"),
 }
 
 # address -> (name, where the notes name it)
@@ -269,6 +288,25 @@ FUNCS = {
     0x080C6E8C: ("fw_wave_slices", "a3"),
     0x0808C12C: ("fw_register_num", "README R"),
     0x0808C0D8: ("fw_register_list", "README R"),
+    # the tasks and their RTOS (x8)
+    0x08044188: ("main", "x8 §1, x2"),
+    0x08043DEC: ("fw_gui_task", "x8 §1, x6 §2: defaultTask's entry, the GUI loop"),
+    0x08043E64: ("fw_audio_task", "x8 §1, x6 §2: audioTask's entry"),
+    0x08043E74: ("fw_card_task", "x8 §1, x6 §2: pcmStreamer's entry"),
+    0x080743B0: ("fw_card_loop", "x8 §2, x2, b2load.c: the card task's loop"),
+    0x08089B58: ("USBH_Thread", "x8 §1: ST's USB host thread"),
+    0x08046938: ("fw_wwdg_start", "x8 §1, x6 §7"),
+    0x08087A44: ("osKernelStart", "x8 §1"),
+    0x08087A70: ("osThreadCreate", "x8 §1, test_tasks"),
+    0x08087AB0: ("osSemaphoreCreate", "x8 §2, test_tasks"),
+    0x08087B80: ("osMessageCreate", "x8 §2, test_tasks"),
+    0x08087B8E: ("osMessagePut", "x8 §2, test_tasks"),
+    0x08088AD8: ("xTaskCreate", "x8 §1, test_tasks"),
+    0x080883BE: ("xQueueGenericCreate", "x8 §2, test_tasks"),
+    0x08088402: ("xQueueGenericSend", "x8 §2, test_tasks"),
+    0x08088756: ("xQueueGenericReceive", "x8 §2, cpu.c's fw_receive"),
+    0x08045AD8: ("fw_sd_post_2", "x8 §2, test_tasks: posts 2 to the SD queue"),
+    0x08045AEC: ("fw_sd_post_1", "x8 §2, test_tasks: posts 1 to the SD queue"),
 }
 
 # address -> (return type or None, [(parameter index, type, name)]); the rest of the parameters stay the decompiler's
@@ -293,6 +331,7 @@ SIGS = {
     0x080B0B74: (None, [(0, "ptr:knob_stepper", "stepper"), (1, "i32", "counts")]),
     0x080B0528: (None, [(0, "ptr:knob", "knob")]),
     0x080A7EE0: (None, [(0, "u32", "id"), (1, "i32", "value"), (2, "ptr:knob", "knob")]),
+    0x08087A70: ("ptr", [(0, "ptr:os_thread_def", "def"), (1, "ptr", "arg")]),
 }
 
 # what `check` must find in each decompile once the types are on: field names, and the callees' names
@@ -300,6 +339,7 @@ CHECK = {
     0x08065550: ["pad->seg[", ".pos", ".step", "pad->fps", "pad->src", "fw_prefetch"],   # H1, the segment start
     0x08066454: ["seg->frac", "seg->pos", "layer->", "fw_clip_read"],                    # H2, the segment reader
     0x08099200: ["fw_cell_store", "->slices", "fw_eng_param"],                           # the full re-post
+    0x08087A70: ["def->entry", "def->name", "def->priority", "def->stack_words", "xTaskCreate"],  # x8 §1
 }
 
 PRIM = {"u8": 1, "u16": 2, "u32": 4, "i32": 4, "i64": 8, "f32": 4, "ptr": 4}
@@ -350,6 +390,16 @@ def lint(notes_dir):
             base, _ = split(t)
             if base.startswith("ptr:") and base[4:] not in STRUCTS:
                 bad.append(f"SIGS {a:#010x}: unknown type {base}")
+    labels = [n for _, n, _ in DATA.values()]
+    if len(set(labels)) != len(labels) or set(labels) & set(names):
+        bad.append("DATA: a label used twice, or also a function's name")
+    for a, (t, name, proof) in DATA.items():
+        if split(t)[0] not in STRUCTS:
+            bad.append(f"DATA {name}: unknown type {t}")
+        if f"{a:08x}" not in notes.lower():
+            bad.append(f"DATA {name}: {a:#010x} is in no note of notes/re")
+        if not proof.startswith("✓"):
+            bad.append(f"DATA {name}: placed without a run")
     if not set(CHECK) <= set(SIGS):
         bad.append("CHECK names a function SIGS does not type")
     return bad
@@ -362,7 +412,7 @@ def ghidra():
 
 
 def apply(program):
-    """Declare the types, name the functions, type the signatures. Returns the problems found."""
+    """Declare the types, name the functions, place the data, type the signatures. Returns the problems found."""
     from ghidra.program.model.data import (ArrayDataType, ByteDataType, CategoryPath, DataTypeConflictHandler,
                                            FloatDataType, IntegerDataType, LongLongDataType, PointerDataType,
                                            StructureDataType, UnsignedIntegerDataType, UnsignedShortDataType)
@@ -414,6 +464,13 @@ def apply(program):
                 bad.append(f"{name}: {a:#010x} is inside {fm.getFunctionContaining(at).getName()}, not a start")
                 continue
             f.setName(name, user)
+
+        listing, symbols = program.getListing(), program.getSymbolTable()
+        for a, (t, name, _) in DATA.items():
+            at, d = space.getAddress(a), dt(t)
+            listing.clearCodeUnits(at, at.add(d.getLength() - 1), False)
+            listing.createData(at, d)
+            symbols.createLabel(at, name, user)
 
         dec = DecompInterface()
         dec.openProgram(program)

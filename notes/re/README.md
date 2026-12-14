@@ -39,6 +39,7 @@ doc has it whole, its §7 the Gate 3b run.
 | [`x5-region-move.md`](x5-region-move.md) | Region Move's two posts: the app clamps neither Loop Start past Loop End nor the reverse (the safe order), each refresh sends the view to the edge it moved, a tick can fall between the posts (inferred) |
 | [`x6-input-and-card-paths.md`](x6-input-and-card-paths.md) | How a knob, the 13 buttons, a touch, play / stop and a preset load reach the app, and the one injection the app cannot tell for each; stock's FatFs beyond open / read / close; stock never resets itself; endpoint 0's 64-B limit; the bench kit's design (section 9), what was built (section 13: two payloads, the data area at the tail's end, the long peek / poke with their flags in DAINTMSK, the chunk's cache lines around stock's SD DMA) and what the review of 12/11 changed (13.1: a knob / tap job holds the box, −8 busy, the cancel job, the box cleared at every boot) (hub #t-054) |
 | [`x7-bootloader-and-install.md`](x7-bootloader-and-install.md) | The Mk1 bootloader 1.0.22 read from the unit: PC2/PC3 (BACK/INFO) and the app's first 128 B decide, nothing else; INFO alone starts the installer; every install erases bank 1 sectors 2-7 and bank 2 sectors 0-6, never sector 7; no buttonless path through a reset, one possible through a jump with PC3 locked (open, §6.1); a cut in the vector window's erase can need a probe; what an updater of our own would need (hub #t-058) |
+| [`x8-tasks-and-queues.md`](x8-tasks-and-queues.md) | The four tasks (`main`'s three from `0x080CFBB0`, ST's USB host thread) with their FreeRTOS priorities and stacks, ✓ by `test_tasks.py` running stock's `osThreadCreate`; the five RTOS queues and who waits on each; the GUI and the audio task meet on memory rings, not queues. Settles Q17: the audio task (6) preempts the GUI and the card task (3), never the reverse |
 
 ## 2. P2 hand-off — Clip Window v1 (Slip only)
 
@@ -615,7 +616,7 @@ corrected accordingly.
 | 14 | Record-over keeps `0x8e/0x91/0x92`; is a finished take ever re-opened by the loader | P3/P5 | Unicorn: X1's `r2/t_len.py` with the loop ids |
 | 15 | Where the UI posts `0x8c` (cellmodeshort) | P3 | USB peek of `L+0x29`/`H+0x29` after using that list |
 | 16 | Top-end dead travel of 0xD knobs on hardware | P3 | bench: Sample mode, zoomed, Loop End past the end and back (Gate 3b check 3b-11) |
-| 17 | Task priorities behind the `fw_setting` race | P3 | static read of the thread-create calls (`main`) |
+| 17 | Task priorities behind the `fw_setting` race | P3 | **settled** (X8 ✓, `test_tasks.py`): audioTask FreeRTOS 6, above defaultTask (the GUI) 3, pcmStreamer 3 and USBH_Thread 4. The audio block can start in the middle of an app-side store update, never the reverse: the audio side validates and keeps the last good pair, the app side needs no guard. The preemption itself is FreeRTOS's, not run |
 | 18 | Last-step overlap at the wrap (Sync on, file > Beat Count): audible? | P3 | bench listen |
 | 19 | Count-4 FX A list with the relocated axis table | P4 | Unicorn: view handler `0x080B1EE4` + `FUN_080B1DE0`, index 3 |
 | 20 | FX A slot, engine address on the unit | P4 | USB peek `0x2405FDE8+0x18` (= `0x30300`), `+0x20`; `0x24014434` (= `0x24037038`) |
