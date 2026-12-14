@@ -178,6 +178,16 @@ Dated, with the reason. The plan is `notes/plan.md`; the hub tracks the tasks (`
   bank 0x22000 and, in a dev build, the kit's 0x1400, so the kit keeps block + 0x95910; `looper.c` reads it through
   `master_tail()` (none without a payload: the Looper stays a Repeater). The block grows by 0x200 (`master.c` asserts
   the offset). Bank 1 with the Looper: `.cave` 56,696 B, 1,040 B free. Not on a unit yet (Gate 4, hub #t-011).
+- **D-050 (2026-12-14) — A Hold A toggle leaves the XY dot where it was on the Looper's types** (hub #t-067, Gate 4's
+  sitting 14/12: « the purple dot comes back to center instead of sitting at its position » · « sound stayed, only the
+  dot moves »). Stock's view puts FX A's dot back to rest (X 1/2, Y 50 %) after a Hold toggle and posts both
+  (`FUN_080b1d68`); D-021 dropped those posts, not the dot. `looper_hold_rest` replaces that call at `0x080b1f66` (the
+  Hold A button only): on Looper / Loop In (the pad's X id is `0x13c`) the dot stays and only the `0x1a` goes up; on
+  Repeater, Gater, Filter it is stock's. A finger-up with Hold off still goes to rest, as stock (the loop is let go).
+  So the DSP no longer skips an X / Y behind a Hold toggle (`after_hold`, `hskip`): with no rest posts left there, a
+  move in that drain or the next is the finger's, and v1 dropped it (an X = 1/2 or Y = 500 right after the toggle).
+  `hskip` stays in `struct lp_dsp`, unused, so no offset moves. Hold alone still engages with the last length and the
+  HPF open (D-021): the dot then shows where it was, not the open HPF. Bank 1: +20 B (looper glue 713 B).
 - **D-034 (2026-11-06) — Region Move posts the pair in the safe order and guards the wrap between the posts** (hub
   #t-042, plan #t-032). `TL Knob:` (`0x1cc`, Loop Start | Move) per pad, saved. In Move, `clipwin_move` (the view's
   forward) posts the knob's Loop Start as two posts: the edge ahead first (Loop End moving forward, Loop Start moving

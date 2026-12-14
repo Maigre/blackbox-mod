@@ -36,8 +36,6 @@
 #define LP_CAP_MARGIN 1024           /* a length must leave this much of the ring free */
 #define LP_FREEZE     512            /* ...and writing stops this far before a held in-point would be overwritten */
 #define LP_EVENTS     32
-#define LP_REST_X     3              /* the XY view's rest values (FUN_080B1CE8): X = the middle band of 7, ... */
-#define LP_REST_Y     500            /* ...Y = the middle of 0..1000 */
 #define LP_LOCK_TOL   2.0f           /* ticks: the grid lock corrects a pass once it is further off than this */
 
 struct lp_ev {
@@ -66,7 +64,7 @@ struct lp_dsp {
     uint8_t npass;                   /* passes of this length since the in-point: exact below 64, else 64 + (n mod 64) */
     uint8_t anch;                    /* in_tick holds: the loop is locked to the engine's grid (playing) */
     uint8_t old_live;                /* the crossfade's outgoing head is the live signal, not the ring */
-    uint8_t hskip;                   /* a Hold toggle's rest posts are still to come (next drain): 1 = X, 2 = Y */
+    uint8_t hskip;                   /* unused since D-050 (a Hold toggle posts no rest values); kept: no offset moves */
     uint32_t in_tick;                /* the in-point's tick, mod LP_BAR4 */
     int32_t rn;                      /* declick: frames left */
     float rs[2];                     /* declick: the step being faded out */

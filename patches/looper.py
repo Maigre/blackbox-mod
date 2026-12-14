@@ -21,6 +21,8 @@ PATCHES = [
     (0x080B1E48, word(AXES), word(sym["lp_axes"] + 4)),
     (0x080B20B8, word(AXES_COUNT), word(sym["lp_axes"])),
     (0x080B20BC, word(AXES), word(sym["lp_axes"] + 4)),
+    # the view's Hold A toggle: on Looper / Loop In the dot stays where it was, no rest posts (D-050)
+    (0x080B1F66, bl(0x080B1F66, 0x080B1D68), bl(0x080B1F66, sym["looper_hold_rest"])),
     # the Repeater's vtable: process (+0x0c) and active (+0x70)
     (0x080DF58C, word(0x0806D859), word(sym["looper_process"] | 1)),
     (0x080DF5F0, word(0x0806D0A1), word(sym["looper_active"] | 1)),

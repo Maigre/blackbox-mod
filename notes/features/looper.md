@@ -84,9 +84,9 @@ true history).
 ### One block (`lp_block`, bank 2; `lp_gather` reads the firmware's objects first)
 
 1. **Messages**, in queue order (`lp_gather` keeps only the last X and Y of each run between touch / Hold / reset
-   events, so a stall can never push a release out of the 32 slots). The view's *rest posts* are skipped: X = 1/2,
-   Y = 500 after a Hold toggle (also when they arrive a drain late: `hskip`), and the X / Y it posts just before a
-   finger-up with Hold off.
+   events, so a stall can never push a release out of the 32 slots). The view's *rest posts* are skipped: the X / Y it
+   posts just before a finger-up with Hold off. A Hold toggle posts none on the Looper's types and leaves the dot
+   where it was (`looper_hold_rest`, D-050), so what follows it is applied.
 2. **Policy.** Finger or Hold and not engaged → catch, unless the clock snapshot is stale (a PLAY / STOP block) or the
    touch-down's X and Y have not arrived yet (the UI task was cut off between its posts): then the catch waits one
    block. Engaged → last block's X / Y now (`lp_length`), this block's next time: rest posts that race ahead of their

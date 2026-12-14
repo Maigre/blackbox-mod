@@ -231,9 +231,10 @@ text = {line.split()[-1].split("/")[-1]: int(line.split()[0]) for line in size[1
 print(f"     bank 1: looper.o {text['looper.o']} B + looper_thunk.o {text['looper_thunk.o']} B; bank 2: looper_dsp.o {text['looper_dsp.o']} B")
 check("the glue is in the cave (bank 1): hooks, latch, process / active wrappers, tick, axis table",
       all(0x080F1E78 <= sym[s] < 0x08100000 for s in ("looper_register_fxa", "looper_latch", "looper_process", "looper_active",
-                                                      "looper_tick", "looper_fxa_set", "lp_axes")), {s: hex(sym[s]) for s in ("looper_latch", "lp_axes")})
+                                                      "looper_tick", "looper_fxa_set", "lp_axes", "looper_hold_rest")), {s: hex(sym[s]) for s in ("looper_latch", "lp_axes")})
 check("the DSP is in bank 2: lp_run, lp_block", all(0x08100000 <= sym[s] < 0x081E0000 for s in ("lp_run", "lp_block")))
-check(f"bank 1 costs at most 700 B ({text['looper.o'] + text['looper_thunk.o']} B)", text["looper.o"] + text["looper_thunk.o"] <= 700)
+check(f"bank 1 costs at most 720 B ({text['looper.o'] + text['looper_thunk.o']} B; 700 until D-050's Hold A hook)",
+      text["looper.o"] + text["looper_thunk.o"] <= 720)
 dis = subprocess.run(["arm-none-eabi-objdump", "-d", "out/obj/looper_dsp.o"], capture_output=True, text=True, check=True).stdout
 calls = sorted({ln.split("<")[1].split(">")[0].split("+")[0] for ln in dis.splitlines() if "\tbl\t" in ln or "\tblx\t" in ln or "\tb.w\t" in ln})
 check("looper_dsp.c calls only itself (bank 2 is leaf code: no libgcc, no memset)",
@@ -399,6 +400,26 @@ ret = u.call(0x080B1EE4, VIEW, 0x24065000, count=5_000_000)
 check("finger-up on FX A with Hold off: the view posts X rest (0x13c = 3) then Y rest (0x30 = 500), and lets the 0x15 = 0 on",
       [(p[2], p[3], p[4]) for p in posts] == [(0x330, P_LEN, 3), (0x330, P_HPF, 500)] and u.uc.reg_read(UC_ARM_REG_R0) == 1, posts)
 
+# the Hold A button (msg 2, button 0x97): stock puts the dot back to rest and posts X / Y there; on the Looper's types
+# the dot stays where the finger left it and only the 0x1a goes up (D-050, hub blackbox#t-067)
+# (the Hold button widget's refresh, FUN_080a3e00, is reduced to the state byte it keeps: view + 0x3c + 0x96 = + 0xd2)
+u.stub(0x080A3E00, lambda: u.uc.mem_write(u.arg(0) + 0x96, bytes([u.arg(1) & 0xFF])))
+for idx, rest in ((3, False), (4, False), (0, True)):
+    u.uc.mem_write(0x24065000, struct.pack("<HHIHHIi", 0x3C, 0, 0, 0x330, 0, idx, 0x18))
+    u.call(0x080B1EE4, VIEW, 0x24065000, count=5_000_000)
+    for on in (1, 0):
+        posts.clear()
+        u.w32(VIEW + 0x22C + 0x40, 5)
+        u.w32(VIEW + 0x22C + 0x44, 220)
+        u.uc.mem_write(0x24065000, struct.pack("<HHIHHIi", 2, 0, 0, 0, 0, 0x97, 0))
+        u.call(0x080B1EE4, VIEW, 0x24065000, count=5_000_000)
+        dot = (u.r32(VIEW + 0x22C + 0x40), u.r32(VIEW + 0x22C + 0x44))
+        want = [(0x330, P_HOLD, on)] + ([(0x330, 0x1C, 2), (0x330, 0x13, 500)] if rest else [])
+        check(f"Hold A {'on' if on else 'off'} on type {idx}: "
+              + ("stock, the dot back to rest (X 1/16, Y 50 %) and both posted" if rest else "the dot stays (5, 220), only the 0x1a is posted"),
+              [(p[2], p[3], p[4]) for p in posts] == want and u.r8(VIEW + 0xD2) == on
+              and (dot != (5, 220) if rest else dot == (5, 220)), (posts, dot))
+
 
 def touch(rig, x=None, y=None):
     """the pad's down handler: 0x15 = 1, then X, then Y at the touch point"""
@@ -418,10 +439,8 @@ def lift(rig, hold=False):
 
 
 def hold_button(rig, v):
-    """the Hold button: 0x1a, then the view's rest values"""
+    """the Hold button: 0x1a alone (on the Looper's types the view posts no rest values after it, D-050)"""
     rig.post(P_HOLD, v)
-    rig.post(P_LEN, 3)
-    rig.post(P_HPF, 500)
 
 
 # ---- T5 the latch and the swap, on the real container
@@ -696,7 +715,7 @@ rig = engaged_rig(x=4)
 hold_button(rig, 1)
 rig.run(1)
 d = rig.dsp()
-check("touch (1/4), then Hold on with its rest posts: latched, still 1/4, HPF open", d["hold"] == 1 and d["len_idx"] == 4 and d["yt"] == 0.0 and d["engaged"] == 1, d)
+check("touch (1/4), then Hold on: latched, still 1/4, HPF open", d["hold"] == 1 and d["len_idx"] == 4 and d["yt"] == 0.0 and d["engaged"] == 1, d)
 lift(rig, hold=True)
 rig.run(1)
 in0 = rig.dsp()["in_idx"]
@@ -822,7 +841,7 @@ for src, mon in ((0, 0), (1, 1)):
             ev += [(P_FINGER, 1), (P_LEN, int(rng.integers(0, 7))), (P_HPF, int(rng.integers(0, 1001)))] if finger else [(P_LEN, 3), (P_HPF, 500), (P_FINGER, 0)]
         elif u_ < 0.08:
             hold ^= 1
-            ev += [(P_HOLD, hold), (P_LEN, 3), (P_HPF, 500)]
+            ev += [(P_HOLD, hold)]
         elif u_ < 0.2:
             ev += [(P_LEN, int(rng.integers(0, 7)))] if rng.random() < 0.5 else [(P_HPF, int(rng.integers(0, 1001)))]
         elif u_ < 0.21:
@@ -912,12 +931,12 @@ for playing in (1, 0):
     h.playing = playing
     h.until(100096)
     h.step([(P_FINGER, 1), (P_LEN, 4), (P_HPF, 0)])
-    h.step([(P_HOLD, 1), (P_LEN, 3), (P_HPF, 500)])
+    h.step([(P_HOLD, 1)])
     h.step([(P_FINGER, 0)])
     while not h.state()["frozen"]:
         h.step()
     h.run(200)
-    h.step([(P_HOLD, 0), (P_LEN, 3), (P_HPF, 500)])
+    h.step([(P_HOLD, 0)])
     g0 = h.state()["g"]
     h.step([(P_FINGER, 1), (P_LEN, 4), (P_HPF, 0)])
     st = h.state()
@@ -979,31 +998,36 @@ h.step([(P_FINGER, 1)])
 h.step()
 check("...and if they never come, it catches a block late with the last length and no HPF", h.state()["engaged"] == 1 and h.state()["len_idx"] == 2)
 
-# Hold toggled with the finger down, its rest posts (X 1/2, Y 500) drained a block after the 0x1a
+# Hold toggled with the finger down (D-050: the view posts no rest values after it on the Looper's types): the loop
+# keeps its length and HPF, and a move right behind the toggle - same drain or the next - is the finger's, applied
 for split in (False, True):
     h = HostRun()
     h.until(243200)
     h.step([(P_FINGER, 1), (P_LEN, 2), (P_HPF, 0)])
     h.run(10)
+    h.step([(P_HOLD, 1)])
+    h.run(3)
+    st = h.state()
+    check(f"Hold on with the finger down ({'then a move a drain later' if split else 'a move in the same drain'}): still 1 bar, HPF open",
+          st["len_idx"] == 2 and st["yt"] == 0.0 and st["hold"] == 1 and st["engaged"] == 1, (st["len_idx"], st["yt"]))
     if split:
+        h.step([(P_HOLD, 0)])
         h.step([(P_HOLD, 1)])
         h.step([(P_LEN, 3), (P_HPF, 500)])
     else:
+        h.step([(P_HOLD, 0)])
         h.step([(P_HOLD, 1), (P_LEN, 3), (P_HPF, 500)])
     h.run(3)
     st = h.state()
-    check(f"Hold on with its rest posts {'a drain late' if split else 'in the same drain'}: still 1 bar, HPF open",
-          st["len_idx"] == 2 and st["yt"] == 0.0 and st["hold"] == 1 and st["engaged"] == 1, (st["len_idx"], st["yt"]))
-h.step([(P_LEN, 3)])
-h.run(2)
-check("...but a real X = 1/2 a drain after that is applied (only the drain right after a Hold toggle is suspect)", h.state()["len_idx"] == 3)
+    check(f"...and an X = 1/2, Y = 50 % {'a drain after' if split else 'in the drain of'} a Hold toggle is applied (v1 took it for a rest post)",
+          st["len_idx"] == 3 and abs(st["yt"] - 0.5) < 1e-6 and st["engaged"] == 1, (st["len_idx"], st["yt"]))
 
 # the tempo moves while a 1-bar loop is latched (a knob nudge, a clock that follows MIDI): the loop stays on the grid
 for bpm2 in (120.1, 121.0, 117.0):
     h = HostRun()
     h.until(243200)
     h.step([(P_FINGER, 1), (P_LEN, 2), (P_HPF, 0)])
-    h.step([(P_HOLD, 1), (P_LEN, 3), (P_HPF, 500)])
+    h.step([(P_HOLD, 1)])
     h.step([(P_FINGER, 0)])
     h.until(288000 + 96000)
     h.set_bpm(bpm2)
@@ -1224,7 +1248,7 @@ frozen_at, ok = None, True
 for b in range(int(60 * FS) // N):
     kk = np.arange(b * N, (b + 1) * N)
     xl, xr = enc(kk)
-    ev = [(P_FINGER, 1), (P_LEN, 2), (P_HPF, 0)] if b == 1900 else [(P_HOLD, 1), (P_LEN, 3), (P_HPF, 500)] if b == 1901 else []
+    ev = [(P_FINGER, 1), (P_LEN, 2), (P_HPF, 0)] if b == 1900 else [(P_HOLD, 1)] if b == 1901 else []
     if b == 1902:
         ev = [(P_FINGER, 0)]
     l, r = hl.block(xl, xr, events=ev, phase=(b * N // 25) % 15360)

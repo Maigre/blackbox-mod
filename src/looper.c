@@ -31,6 +31,7 @@ typedef uint8_t *(*bus_fn)(uint8_t *ctx, unsigned index);
 typedef int (*frames_fn)(uint8_t *buf);
 typedef void (*chans_fn)(uint8_t *buf, float **l, float **r);
 typedef uint8_t *(*queue_fn)(uint8_t *ctx, uint32_t chan);
+typedef void (*xy_rest_fn)(uint8_t *view, void *desc, uint8_t *pad, const uint16_t *axes);
 #define fw_register_list ((register_list_fn)FN(0x0808c0d8))
 #define fw_rep_reset     ((fx_fn)FN(0x0806d03c))      /* the Repeater's vt+0x78 */
 #define fw_rep_process   ((process_fn)FN(0x0806d858)) /* the Repeater's vt+0x0c */
@@ -39,6 +40,7 @@ typedef uint8_t *(*queue_fn)(uint8_t *ctx, uint32_t chan);
 #define fw_buf_frames    ((frames_fn)FN(0x0804d8e8))
 #define fw_buf_lr        ((chans_fn)FN(0x0804d9c0))   /* both channels, clearing / copying L to R as the flags ask */
 #define fw_queue         ((queue_fn)FN(0x0805f2c8))   /* the engine messages of one channel, this block */
+#define fw_xy_rest       ((xy_rest_fn)FN(0x080b1d68)) /* the XY view: a pad's dot back to its rest point, X and Y posted */
 
 #define REP_VT        0x080df580u     /* the Repeater's vtable */
 #define FXA_CLASS     ((const uint8_t *)0x080df6d8)   /* FX A index -> class: 40 3f 3d */
@@ -82,6 +84,19 @@ void looper_register_fxa(void *table, int param, const char *label, const char *
     fw_register_list(table, param, label, b2_present() ? fxa_names : fxa_names_none, 5, xml);
     /* "Length:" and the stock Clip Quant names 4 bars .. 1/16 (0x080ecb0c; its 8th, None, is left out) */
     fw_register_list(table, P_LP_LEN, (const char *)0x080cb8bc, (const char *const *)0x080ecb0c, LP_LENS, "looperlen");
+}
+
+/*
+ * Replaces bl FUN_080b1d68 @0x080b1f66: the XY view's Hold A toggle (button 0x97, after its 0x1a is posted). Stock puts
+ * FX A's dot back to its rest point (X 1/2, Y 50 %) and posts X and Y there. A Looper keeps its length and HPF through
+ * a Hold toggle (D-021), so on Looper / Loop In the dot stays where it was and nothing more is posted (D-050). The
+ * finger-up with Hold off (0x080b202e) still goes to rest, as stock: the loop is let go there.
+ */
+void looper_hold_rest(uint8_t *view, void *desc, uint8_t *pad, const uint16_t *axes)
+{
+    if (axes[0] == P_LP_LEN)
+        return;
+    fw_xy_rest(view, desc, pad, axes);
 }
 
 /*

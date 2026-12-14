@@ -274,44 +274,30 @@ void lp_block(struct lp_dsp *d, const struct lp_in *in, float *l, float *r, int 
     if (d->w >= cap || d->w < 0)
         d->w = 0;
 
-    /* ---- the messages. The XY view posts "rest" values for X and Y that are not the finger's: right after a Hold
-       toggle, and right before a finger-up that leaves Hold off. Those are skipped, also when this block cut the UI
-       task off between a Hold toggle and its rest posts (they then lead the next drain: hskip). */
+    /* ---- the messages. The XY view posts "rest" values for X and Y that are not the finger's right before a
+       finger-up that leaves Hold off: those are skipped. A Hold toggle posts none on the Looper's types (bank 1's
+       looper_hold_rest, D-050): the dot stays where it was, so an X / Y after one is the finger's and is applied. */
     int ne = in->nev > LP_EVENTS ? LP_EVENTS : in->nev;
     uint8_t skip[LP_EVENTS];
-    int h = d->hold, after_hold = 0, carry = d->hskip, rest = 0;
+    int h = d->hold;
     int down = 0, got = 0;                   /* a touch-down is the last touch event here; its X (1) / Y (2) came */
     for (int i = 0; i < ne; i++) {
         unsigned id = in->ev[i].id;
         int v = in->ev[i].v;
         skip[i] = 0;
-        if (id == P_LP_FINGER || id == P_LP_HOLD || id == LP_EV_RESET) {
-            carry = rest = after_hold = 0;
-            if (id == P_LP_FINGER) {
-                if (!v && !h)
-                    skip[i] = 2;             /* a release the view announced with rest posts */
-                down = v != 0;
-                got = 0;
-            } else if (id == P_LP_HOLD) {
-                h = v != 0;
-                after_hold = 1;
-                rest = 3;                    /* its rest posts, X then Y, are to follow */
-            } else {
-                h = 0;
-            }
+        if (id == P_LP_FINGER) {
+            if (!v && !h)
+                skip[i] = 2;                 /* a release the view announced with rest posts */
+            down = v != 0;
+            got = 0;
+        } else if (id == P_LP_HOLD) {
+            h = v != 0;
+        } else if (id == LP_EV_RESET) {
+            h = 0;
         } else {
-            int bit = id == P_LP_LEN ? 1 : 2;
-            got |= bit;
-            rest &= ~bit;
-            if (after_hold) {
-                skip[i] = 1;
-            } else if ((carry & bit) && v == (bit == 1 ? LP_REST_X : LP_REST_Y)) {
-                skip[i] = 1;                 /* the last drain's Hold toggle's rest post, a drain late */
-                carry &= ~bit;
-            }
+            got |= id == P_LP_LEN ? 1 : 2;
         }
     }
-    d->hskip = (uint8_t)rest;
     int before_rel = 0;
     for (int i = ne - 1; i >= 0; i--) {
         unsigned id = in->ev[i].id;
