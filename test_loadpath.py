@@ -1,0 +1,214 @@
+"""Stock's load path under Unicorn, with the app's own code (blackbox#t-074; notes/re/x3-region-data-path.md §3).
+
+Runs the pad load FUN_080A0AC8 and the 0xE handler FUN_080A121C for real, on the stock image AND on ours (our two
+hooks inside the load: sel_clear at 0x080A0B6C, the empty-pad defaults at 0x080A0CBA), on a pad store built by
+stock's own FUN_08093F20, and asserts what each leaves on the pad and in the engine, in order, the same on both.
+Real: the store's accessors, the browser's path join (FUN_0809170C: project folder + the file's name), the name copy
+into the store, the full re-post FUN_08099200 and the cell finder FUN_0809A9C4. Recorded, not run: ParamPost
+(FUN_0804C59C), the engine's slice clear (FUN_0804C69C), the slot close (FUN_0804C3A8), the load request (FUN_0804C310,
+which writes the asset id into the pad record as the loader would), the UI posts.
+
+What this is looking for is F-n's shape (blackbox#t-026): a pad that shows its file and stays silent. NOT run yet: the
+loader task's header read against a model of the card (its frame count, a short copy), the 0x1B metadata apply after
+it, a preset load's walk over the cells, and the unit.
+"""
+import struct
+import sys
+
+from unicorn.arm_const import UC_ARM_REG_SP
+
+from emu import Emu
+
+IMAGE = "out/solo+slice+duck+chord+cond+filter+cpu+od+comp+seqfix+fx2+munchi+master+fault+cave/BLACKBOX.bin"
+STOCK = "firmware/BLACKBOX-3.1.9.bin"
+APP = 0x24020088
+PADS = APP + 0x1840                              # + row * 0xF0 + col * 0x30 (FUN_08098D0C)
+RECS = APP + 0x8A88                              # + row * 0x78 + col * 0x18 (FUN_0809A778): +0 asset, +0xE fresh
+PROJECT = 0x2401F508                             # FUN_0809170C's object: +0x394 the project folder's string
+HOST = 0x2400A9C0
+CELL, PATH, TYPE, ENTRIES, NAME, FOLDER = 0x24070000, 0x24074000, 0x24073100, 0x24060000, 0x24078000, 0x24079000
+CELL_TAG, STORE_VT = 0x080EAF38, 0x080EEAFC      # a pad cell's tag; the store's vtable (+0 = its type byte, +8)
+LOAD, FRAMES, STORE_NEW, STORE_SET = 0x080A0AC8, 0x080A121C, 0x08093F20, 0x08093ECC
+ROW, COL, ASSET = 1, 2, 7
+CODE = ROW << 4 | COL                            # the cell's code; the engine's pad id is ROW << 8 | COL
+PAD_ID = ROW << 8 | COL
+LOOP_IDS = (0x8E, 0x8F, 0x90, 0x91, 0x92)
+fails = 0
+
+
+def check(label, cond, detail=""):
+    global fails
+    print(("PASS " if cond else "FAIL ") + label + ("" if cond else f"  [{detail}]"))
+    fails += not cond
+
+
+def machine(image):
+    m = Emu(image, "out/cave.elf")
+    m.uc.mem_map(0x38800000, 0x1000)             # backup SRAM and RCC / PWR: our hook's bank lookup (sel_clear)
+    m.uc.mem_map(0x58024000, 0x1000)
+    m.uc.mem_map(0xC0000000, 0x100000)
+    m.log, m.heap = [], [ENTRIES]
+
+    def alloc():
+        n, a = m.arg(0), m.heap[0]
+        m.heap[0] += (n + 15) & ~15
+        m.uc.mem_write(a, bytes(n))
+        m.ret(a)
+
+    def post():                                  # ParamPost(host, code, id, value, [sp] flag)
+        value = struct.unpack("<i", struct.pack("<I", m.arg(3) & 0xFFFFFFFF))[0]
+        m.log.append(("post", m.arg(1) & 0xFFFF, m.arg(2) & 0xFFFF, value, m.r32(m.uc.reg_read(UC_ARM_REG_SP))))
+        m.ret(0)
+
+    def load_req():                              # FUN_0804C310(host, code, path, [sp] 1, [sp+4] pad record)
+        sp = m.uc.reg_read(UC_ARM_REG_SP)
+        rec = m.r32(sp + 4) & 0xFFFFFFFF
+        m.log.append(("load", m.arg(1) & 0xFFFF, m.cstr(m.arg(2)), m.r32(sp), rec))
+        m.w32(rec, ASSET)
+        m.ret(0)
+
+    def rec(name):
+        def f():
+            m.log.append((name,) + tuple(m.arg(i) & 0xFFFFFFFF for i in range(1, 4)))
+            m.ret(0)
+        return f
+
+    m.stubs[0x0804436C] = alloc
+    m.stubs[0x0804C59C] = post
+    m.stubs[0x0804C310] = load_req
+    for a, n in ((0x0804C69C, "clear"), (0x0804C3A8, "close"), (0x080B5758, "ui"), (0x0809EAEC, "ui"),
+                 (0x08090C1C, "multisample"), (0x0809DF18, "unselect"), (0x0809A538, "ui")):
+        m.stubs[a] = rec(n)
+    return m
+
+
+def store_of():
+    return PADS + ROW * 0xF0 + COL * 0x30
+
+
+def fresh(m):
+    return m.r8(RECS + ROW * 0x78 + COL * 0x18 + 0xE)
+
+
+def entries(m):
+    s = store_of()
+    ent, n = m.r32(s + 4) & 0xFFFFFFFF, m.r16(s + 0xA)
+    return {m.r16(ent + 8 * i): m.r32(ent + 8 * i + 4) for i in range(n)}
+
+
+def pad(m, vals, type_=3):
+    """A pad whose store stock's own FUN_08093F20 built (type 3), then vals set through the real setter."""
+    s = store_of()
+    m.heap[0] = ENTRIES
+    m.uc.mem_write(s, bytes(0x30))
+    m.uc.mem_write(TYPE, bytes([3]))
+    m.call(STORE_NEW, s, TYPE)
+    m.w32(s, STORE_VT)
+    m.uc.mem_write(s + 8, bytes([type_]))
+    for k, v in vals.items():
+        m.call(STORE_SET, s, k, v)
+    m.w32(s + 0x18, NAME)
+    m.uc.mem_write(NAME, b"OLD.WAV\0")
+    m.uc.mem_write(RECS, bytes(4 * 0x78))
+    m.w32(PROJECT + 0x394, FOLDER)
+    m.uc.mem_write(FOLDER, b"/Presets/SYNTH B\0")
+    m.uc.mem_write(CELL, struct.pack("<IHH", CELL_TAG, CODE, 0))
+    m.log.clear()
+
+
+def load(m, file="RC000032.WAV"):
+    m.uc.mem_write(PATH, file.encode() + b"\0")
+    m.call(LOAD, APP, PATH, CELL, 0)
+    return list(m.log)
+
+
+def frames(m, n):
+    m.log.clear()
+    m.call(FRAMES, APP, ASSET, n & 0xFFFFFFFF, n >> 32)
+    return list(m.log)
+
+
+CLIP = {0x8B: 1, 0x8E: 1, 0x8F: 100, 0x90: 96000, 0x91: 24000, 0x92: 72000}
+runs = {}
+for name, image in (("stock", STOCK), ("ours", IMAGE)):
+    m = machine(image)
+    r = runs[name] = {}
+    # --- 1. the pad load on a used Clip pad: Loop Forward [24000, 72000), Start 100, Length 96000
+    pad(m, CLIP)
+    r["load"] = load(m)
+    r["after_load"] = entries(m)
+    r["fresh"] = fresh(m)
+    r["len20"] = (m.r32(store_of() + 0x20), m.r32(store_of() + 0x24))
+    r["name"] = m.cstr(NAME)
+    r["asset"] = m.r32(RECS + ROW * 0x78 + COL * 0x18)
+    # --- 2. the loader's 0xE {asset, 50000 frames}: the file opened
+    r["frames"] = frames(m, 50000)
+    r["after_frames"] = entries(m)
+    r["len20_after"] = (m.r32(store_of() + 0x20), m.r32(store_of() + 0x24))
+    # --- 3. the same load, then 0xE with 0 frames: what the loader posts when the header read fails (x3 §3)
+    pad(m, CLIP)
+    load(m)
+    r["zero"] = frames(m, 0)
+    r["after_zero"] = entries(m)
+    r["len20_zero"] = (m.r32(store_of() + 0x20), m.r32(store_of() + 0x24))
+
+for name, r in runs.items():
+    kinds = [x[0] for x in r["load"]]
+    first = {k: kinds.index(k) for k in ("clear", "close", "load", "post") if k in kinds}
+    a = r["after_load"]
+    check(f"{name}: the pad load zeroes Start 0x8F, Length 0x90, Loop Start 0x91, keeps Loop End 0x92 and Loop Mode 0x8E, "
+          f"Clip kept ({ {hex(k): a.get(k) for k in (0x8B,) + LOOP_IDS} })",
+          (a[0x8B], a[0x8E], a[0x8F], a[0x90], a[0x91], a[0x92]) == (1, 1, 0, 0, 0, 72000))
+    check(f"{name}: ... the pad record's fresh byte := 1, the store's file length +0x20 := 0, the store names the new file",
+          r["fresh"] == 1 and r["len20"] == (0, 0) and r["name"] == "RC000032.WAV", (r["fresh"], r["len20"], r["name"]))
+    check(f"{name}: ... in order: the engine's slice list cleared, the slot's close queued, the load request (the path made relative "
+          f"to the project folder: the store's name), then the full re-post of the store",
+          [k for k in ("clear", "close", "load", "post") if k in first] == ["clear", "close", "load", "post"]
+          and sorted(first.values()) == [first[k] for k in ("clear", "close", "load", "post")], first)
+    ld = [x for x in r["load"] if x[0] == "load"]
+    check(f"{name}: ... the load request carries the pad id {PAD_ID:#x} (row << 8 | col), the path as the browser handed it, "
+          f"flag 1 and the pad record, whose asset field the loader then fills ({ld[:1]})",
+          len(ld) == 1 and ld[0][1:] == (PAD_ID, "RC000032.WAV", 1, RECS + ROW * 0x78 + COL * 0x18) and r["asset"] == ASSET, ld)
+    posted = {x[2]: x[3] for x in r["load"] if x[0] == "post"}
+    check(f"{name}: ... the re-post sends Length 0 and Loop End 72000 (a stale end) to the engine before the file is open",
+          posted.get(0x90) == 0 and posted.get(0x92) == 72000, {hex(k): posted.get(k) for k in LOOP_IDS})
+    f = r["after_frames"]
+    check(f"{name}: 0xE with 50000 frames: Length := Loop End := 50000, Loop Start 0, Loop Mode kept, +0x20 := 50000",
+          (f[0x90], f[0x92], f[0x91], f[0x8E], f[0x8B]) == (50000, 50000, 0, 1, 1) and r["len20_after"] == (50000, 0),
+          ({hex(k): f.get(k) for k in LOOP_IDS}, r["len20_after"]))
+    fp = [(x[2], x[3], x[4]) for x in r["frames"] if x[0] == "post"]
+    check(f"{name}: ... posts 0x8F, 0x90, 0x91, 0x92 to the engine with flag 0, in that order ({fp})",
+          fp[:4] == [(0x8F, 0, 0), (0x90, 50000, 0), (0x91, 0, 0), (0x92, 50000, 0)], fp)
+    z = r["after_zero"]
+    zp = [x for x in r["zero"] if x[0] == "post"]
+    check(f"{name}: 0xE with 0 frames (a failed header read): nothing changes - Length stays 0, Loop End 72000 stale, "
+          f"+0x20 0, nothing posted: a pad that names its file and has no length (F-n's shape on the app side)",
+          (z[0x90], z[0x92], z[0x8F], z[0x91]) == (0, 72000, 0, 0) and r["len20_zero"] == (0, 0) and not zp,
+          ({hex(k): z.get(k) for k in LOOP_IDS}, r["len20_zero"], zp[:3]))
+
+s, o = runs["stock"], runs["ours"]
+ids = set(s["after_load"])
+
+
+def stock_part(run):
+    """A run restricted to stock's own ids: our store defaults (0x14C.., 0x170.., 0x1A9..) and their re-posts left out."""
+    out = {}
+    for k, v in run.items():
+        if isinstance(v, dict):
+            out[k] = {i: x for i, x in v.items() if i in ids}
+        elif isinstance(v, list):
+            out[k] = [x for x in v if x[0] != "post" or x[2] in ids]
+        else:
+            out[k] = v
+    return out
+
+
+ours_only = sorted(set(o["after_load"]) - ids)
+check(f"ours leaves the pad, the record and the engine exactly as stock does at every step, on every one of stock's "
+      f"{len(ids)} ids, in the same order; the only difference is our {len(ours_only)} own ids in the store and the re-post "
+      f"(our hooks in the load, sel_clear and the empty-pad defaults, change nothing on a Clip pad with no selection)",
+      stock_part(s) == stock_part(o) and all(i >= 0x14C for i in ours_only),
+      [k for k in s if stock_part(s)[k] != stock_part(o)[k]])
+
+print(f"{fails} failed")
+sys.exit(1 if fails else 0)
