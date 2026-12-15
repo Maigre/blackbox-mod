@@ -171,5 +171,7 @@ list must read Looper / Loop In, not `---`.
    power cycle, FX A's type and Hold (#21).
 
 State on the unit, for when something looks wrong (`bench/bbusb.py peek`, dev build): the boot block's address is
-the word at `0x38800F70`; the Looper's bank is at that `+ 0x84100`: `+4` the mode (3 / 4), `+0x1c` the `lp_dsp`
-(`test_looper.py`'s `DSP_FMT` decodes it: `engaged` at `+0x2c`, `in_idx` `+0x38`, `phi` `+0x3c`, `npass` `+0x80`).
+the word at `0x38800F70`; the Looper's bank is at that `+ 0x96d10` (`master_tail()`, the block + `CORE_BYTES`
+0x1d110, then `LP_OFFSET`; `+ 0x95910` in a public build, which has no kit area): `+0` the magic `LPR1`, `+4` the
+mode (3 / 4), `+0x1c` the `lp_dsp` (`test_looper.py`'s `DSP_FMT` decodes it: `engaged` at `+0x2c`, `in_idx` `+0x38`,
+`phi` `+0x3c`, `npass` `+0x80`).
