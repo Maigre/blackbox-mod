@@ -8,9 +8,13 @@ into the store, the full re-post FUN_08099200 and the cell finder FUN_0809A9C4. 
 (FUN_0804C59C), the engine's slice clear (FUN_0804C69C), the slot close (FUN_0804C3A8), the load request (FUN_0804C310,
 which writes the asset id into the pad record as the loader would), the UI posts.
 
+Then stock's WAV header reader FUN_08076AF4 runs for real against a model of the card (f_open / f_read / f_lseek
+stubbed to serve a file, as test_b2load.py's card does; the FIL's size +0x10 and position +0x38 kept current), on a
+whole file and on short copies of it.
+
 What this is looking for is F-n's shape (blackbox#t-026): a pad that shows its file and stays silent. NOT run yet: the
-loader task's header read against a model of the card (its frame count, a short copy), the 0x1B metadata apply after
-it, a preset load's walk over the cells, and the unit.
+loader task FUN_080741D0 itself (its frame count, data size / block align, is x3 section 3's static read, done here in
+Python), the 0x1B metadata apply, a preset load's walk over the cells, and the unit.
 """
 import struct
 import sys
@@ -185,6 +189,79 @@ for name, r in runs.items():
           f"+0x20 0, nothing posted: a pad that names its file and has no length (F-n's shape on the app side)",
           (z[0x90], z[0x92], z[0x8F], z[0x91]) == (0, 72000, 0, 0) and r["len20_zero"] == (0, 0) and not zp,
           ({hex(k): z.get(k) for k in LOOP_IDS}, r["len20_zero"], zp[:3]))
+
+# --- 4. the header read on the card: a whole file, and short copies of it (F-n 21/10: a copy cut short on the card)
+WAVOBJ, FIL = 0x24050000, 0x24051000
+F_OPEN, F_READ, F_LSEEK, F_CLOSE, READER = 0x08086534, 0x08086866, 0x08086D96, 0x08086D76, 0x08076AF4
+
+
+def wavfile(frames, ch=2, bits=16, rate=48000):
+    ba = ch * bits // 8
+    fmt = struct.pack("<HHIIHH", 1, ch, rate, rate * ba, ba, bits)
+    body = b"WAVE" + b"fmt " + struct.pack("<I", 16) + fmt + b"data" + struct.pack("<I", frames * ba) + bytes(frames * ba)
+    return b"RIFF" + struct.pack("<I", len(body)) + body
+
+
+class Card:
+    def __init__(self, m):
+        self.m, self.data, self.pos = m, b"", 0
+        m.stubs[F_OPEN], m.stubs[F_READ], m.stubs[F_LSEEK] = self.f_open, self.f_read, self.f_lseek
+        m.stub(F_CLOSE, value=0)
+
+    def sync(self):
+        self.m.uc.mem_write(FIL + 0x10, struct.pack("<Q", len(self.data)))
+        self.m.uc.mem_write(FIL + 0x38, struct.pack("<Q", self.pos))
+
+    def f_open(self):
+        self.pos = 0
+        self.sync()
+        self.m.ret(0)
+
+    def f_read(self):
+        to, n, got = self.m.arg(1), self.m.arg(2), self.m.arg(3)
+        chunk = self.data[self.pos:self.pos + n]
+        self.m.uc.mem_write(to, chunk)
+        self.m.w32(got, len(chunk))
+        self.pos += len(chunk)
+        self.sync()
+        self.m.ret(0)
+
+    def f_lseek(self):                           # f_lseek(fil, offset): 64-bit, r2:r3
+        self.pos = self.m.arg(2) | self.m.arg(3) << 32
+        self.sync()
+        self.m.ret(0)
+
+
+def header(m, card, data):
+    card.data = data
+    m.uc.mem_write(WAVOBJ, bytes(0x100))
+    m.w32(WAVOBJ + 4, FIL)
+    m.uc.mem_write(PATH, b"RC000032.WAV\0")
+    m.call(READER, WAVOBJ, PATH, 0)
+    ok = m.uc.reg_read(66)                       # r0
+    return ok, m.r32(WAVOBJ + 8), m.r32(WAVOBJ + 0x10), m.r16(WAVOBJ + 0x24)
+
+
+whole = wavfile(50000)
+cuts = {"whole": whole, "40000 B of audio": whole[:0x2C + 40000], "2 B of audio": whole[:0x2C + 2]}
+for name, image in (("stock", STOCK), ("ours", IMAGE)):
+    m = machine(image)
+    card = Card(m)
+    got = {k: header(m, card, v) for k, v in cuts.items()}
+    check(f"{name}: the header reader on the card: the whole file reads OK, audio from byte 0x2C, 200000 B, block align 4 "
+          f"({got['whole']})", got["whole"] == (1, 0x2C, 200000, 4), got["whole"])
+    check(f"{name}: ... a short copy (40000 B, then 2 B of the 200000 the header promises) reads OK too and reports the "
+          f"header's 200000 B: the reader never holds the data size against the file's ({got['40000 B of audio']}, "
+          f"{got['2 B of audio']})", got["40000 B of audio"] == got["2 B of audio"] == got["whole"], got)
+    n = got["40000 B of audio"][2] // got["40000 B of audio"][3]
+    pad(m, CLIP)
+    load(m)
+    frames(m, n)
+    f = entries(m)
+    check(f"{name}: ... so the loader's frame count is the header's {n} and the 0xE handler gives the pad Length = Loop End = "
+          f"{n} where the card holds 10000 frames: the pad shows its file, plays a first chunk and then nothing, as F-n did "
+          f"on 21/10", (f[0x90], f[0x92]) == (50000, 50000) and len(cuts["40000 B of audio"]) - 0x2C == 10000 * 4,
+          {hex(k): f.get(k) for k in (0x90, 0x92)})
 
 s, o = runs["stock"], runs["ours"]
 ids = set(s["after_load"])
