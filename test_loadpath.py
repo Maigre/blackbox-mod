@@ -16,10 +16,15 @@ Then a preset load's own path: the card task's reply "preset loaded" reaches the
 cell walk FUN_0809CB4C (at 0x080A2A92). Its part over the 16 pads runs real (stopped at 0x0809CC84, where it leaves
 them), on 16 stores built as above, then the 0xE handler on a pad the walk loaded.
 
+Then the 0x1B metadata apply FUN_0809D998, real, on a meta the real reader parsed (acid + smpl, before the audio or
+after it, whole file or short copy), through a model of the loader slot as FUN_080741D0 leaves it (its slot read
+FUN_08071280 and meta copy FUN_0807744C real): after a pad load (fresh) and after the preset walk (not fresh).
+
 What this is looking for is F-n's shape (blackbox#t-026): a pad that shows its file and stays silent. NOT run yet: the
 loader task FUN_080741D0 itself (its frame count, data size / block align, is x3 section 3's static read, done here in
-Python), the 0x1B metadata apply, the walk past the pads (the multisample entries, FUN_0809B044), the first launch
-after a boot, and the unit.
+Python; its slot is modelled), the walk past the pads (the multisample entries, FUN_0809B044), the first launch after
+a boot (mapped, not run: the card's settings reply 0x080A2B62 -> FUN_0809E518 -> LoadBank -> the same preset reply and
+walk), and the unit.
 """
 import struct
 import sys
@@ -231,8 +236,8 @@ class Card:
         self.sync()
         self.m.ret(0)
 
-    def f_lseek(self):                           # f_lseek(fil, offset): 64-bit, r2:r3
-        self.pos = self.m.arg(2) | self.m.arg(3) << 32
+    def f_lseek(self):                           # f_lseek(fil, offset): 64-bit, r2:r3; a file opened to read clips
+        self.pos = min(self.m.arg(2) | self.m.arg(3) << 32, len(self.data))  # the pointer to its size (FatFs)
         self.sync()
         self.m.ret(0)
 
@@ -378,6 +383,126 @@ check(f"ours walks the preset's pads exactly as stock: the same load requests an
       and [x for x in sw["walk"] if x[0] == "post"] == [x for x in ow["walk"] if x[0] == "post" and x[2] in stock_ids]
       and all({k: v for k, v in ow[n, "after"].items() if k in stock_ids} == sw[n, "after"]
               and ow[n, "len20"] == sw[n, "len20"] for n in (50000, 0)))
+
+
+# --- 6. the 0x1B metadata apply FUN_0809D998, real, after a header read with a meta (acid looping 8 beats, root 60,
+# smpl loop [10000, 29999]) on the whole file and on a short copy, with the chunks before the audio and after it. The
+# loader slot is modelled as FUN_080741D0 leaves it (x3 §3): host+0x4348 the slot table, host+0x434C the asset -> slot
+# map, slot+0x2C its open flag, slot+0x168 its meta object (-> the 0x23C block the real reader filled). The slot read
+# FUN_08071280 and the meta copy FUN_0807744C into the app's meta object at app+0xE984 run real.
+SLOTS, SRC, SRCBLK, DST = 0x2407A000, 0x2407B000, 0x2407B100, 0x2407C000
+APPLY = 0x0809D998
+META_IDS = (0x8B, 0x8E, 0x8F, 0x90, 0x91, 0x92, 0xD0, 0xD2)
+
+
+def metawav(frames, before):
+    """wavfile() with an acid chunk (looping, 8 beats, root 60) and a smpl chunk (unity 60, one loop [10000, 29999])."""
+    acid = b"acid" + struct.pack("<I", 24) + struct.pack("<IHHfIHHf", 0, 60, 0x8000, 0.0, 8, 4, 4, 120.0)
+    smpl = b"smpl" + struct.pack("<I", 36 + 24) + struct.pack("<9I", 0, 0, 20833, 60, 0, 0, 0, 1, 0) \
+        + struct.pack("<6I", 0, 0, 10000, 29999, 0, 0)
+    w = wavfile(frames)
+    fmt_end, audio = 12 + 8 + 16, w[12 + 8 + 16:]
+    body = w[8:fmt_end] + (acid + smpl + audio if before else audio + acid + smpl)
+    return b"RIFF" + struct.pack("<I", len(body)) + body
+
+
+def read_meta(m, data):
+    """The real reader with a meta object: what it parsed (meta+0x21C non-empty, beats, loop, root)."""
+    card = Card(m)
+    card.data = data
+    m.w32(SRC, SRCBLK)
+    m.uc.mem_write(SRCBLK, bytes(0x23C))
+    m.uc.mem_write(WAVOBJ, bytes(0x100))
+    m.w32(WAVOBJ + 4, FIL)
+    m.uc.mem_write(PATH, b"RC000032.WAV\0")
+    m.call(READER, WAVOBJ, PATH, SRC)
+    return (m.uc.reg_read(66), m.r8(SRCBLK + 0x21C), m.r32(SRCBLK + 4), m.r32(SRCBLK + 0x20C), m.r32(SRCBLK + 0x210),
+            m.r32(SRCBLK), m.r32(WAVOBJ + 0x10) // max(m.r16(WAVOBJ + 0x24), 1))
+
+
+def slot(m):
+    m.w32(HOST + 0x4348, SLOTS)
+    m.uc.mem_write(HOST + 0x434C, b"\xff\xff" * 0x240)
+    m.uc.mem_write(HOST + 0x434C + 2 * ASSET, b"\0\0")
+    m.uc.mem_write(SLOTS, bytes(0x170))
+    m.uc.mem_write(SLOTS + 0x2C, b"\1")
+    m.w32(SLOTS + 0x168, SRC)
+    m.w32(APP + 0xE984, DST)
+    m.uc.mem_write(DST, bytes(0x23C))
+
+
+def apply(m):
+    m.log.clear()
+    m.call(APPLY, APP, ASSET)
+    return [x for x in m.log if x[0] == "post"], {k: v for k, v in entries(m).items() if k in META_IDS}, fresh(m)
+
+
+CHUNKS = 8 + 24 + 8 + 36 + 24                  # acid + smpl, with their headers
+
+
+def cut(w, where):
+    """a short copy: 10000 of the 50000 frames, the chunks too when they sit after the audio"""
+    return w[:len(w) - (50000 - 10000) * 4 - (CHUNKS if where == "after" else 0)]
+
+
+FILES = {(where, c): metawav(50000, where == "before") if c == "whole" else cut(metawav(50000, where == "before"), where)
+         for where in ("before", "after") for c in ("whole", "short")}
+assert all(len(FILES[w, "short"]) == 0x2C + 40000 + (CHUNKS if w == "before" else 0) for w in ("before", "after"))
+metas = {}
+for name, image in (("stock", STOCK), ("ours", IMAGE)):
+    mt = metas[name] = {}
+    for key, data in FILES.items():
+        m = machine(image)
+        mt[key + ("read",)] = read_meta(m, data)
+        if not mt[key + ("read",)][1]:
+            continue                             # an empty meta: the loader posts no 0x1B
+        slot(m)                                  # --- the pad load: fresh, then 0xE with the header's frames, then 0x1B
+        pad(m, CLIP)
+        load(m)
+        frames(m, mt[key + ("read",)][6])
+        mt[key + ("fresh",)] = apply(m)
+        w = walk_machine(image)                  # --- the preset walk: not fresh, then 0xE, then 0x1B
+        read_meta(w, data)
+        slot(w)
+        bank(w)
+        w.call(WALK, APP)
+        frames(w, mt[key + ("read",)][6])
+        mt[key + ("walk",)] = apply(w)
+
+for name, mt in metas.items():
+    rd = {k[0:2]: v for k, v in mt.items() if k[2] == "read"}
+    check(f"{name}: the header reader keeps a meta (acid 8 beats, smpl [10000, 29999], root 60) from the whole file, either "
+          f"chunk order, and from a short copy whose chunks sit before the audio; a short copy whose chunks sit after "
+          f"the audio reads OK with an EMPTY meta (no 0x1B follows), the header's 50000 frames all four times ({rd})",
+          all(rd[k][:6] == (1, 1, 8, 10000, 29999, 60) for k in (("before", "whole"), ("before", "short"), ("after", "whole")))
+          and rd["after", "short"][:2] == (1, 0) and {v[6] for v in rd.values()} == {50000}, rd)
+    posts, st, fr = mt["before", "short", "fresh"]
+    check(f"{name}: 0x1B after a pad load of the short copy (fresh): Clip, Loop Forward, Loop [10000, 29999] from the "
+          f"file, Root 60, Beat Count 8, Length the header's 50000 where the card holds 10000 frames: the loop the pad "
+          f"plays lies past the copy's last frame, silence; the fresh byte cleared ({st}, fresh {fr})",
+          (st[0x8B], st[0x8E], st[0x91], st[0x92], st[0xD0], st[0xD2], st[0x90]) == (1, 1, 10000, 29999, 60, 8, 50000)
+          and fr == 0, (st, fr))
+    wp, ws, wf = mt["before", "short", "walk"]
+    check(f"{name}: 0x1B after a preset load (not fresh): only Root 60 and Beat Count 8, posted with flag 0; Pad Mode, "
+          f"Start, Length 96000 and Loop [24000, 72000) stay as the preset saved them: the file's own loop is not "
+          f"applied ({[(x[2], x[3], x[4]) for x in wp]})",
+          [(x[1], x[2], x[3], x[4]) for x in wp] == [(PAD_ID, 0xD0, 60, 0), (PAD_ID, 0xD2, 8, 0)]
+          and (ws[0x8B], ws[0x8E], ws[0x8F], ws[0x90], ws[0x91], ws[0x92]) == (1, 1, 100, 96000, 24000, 72000), (wp, ws))
+
+
+
+def same_on_stock_ids(a, b):
+    """ours' (posts, store, fresh) against stock's: on stock's ids the same posts in the same order; the extra posts
+    are our own ids (>= 0x14C), sent by the fresh path's full re-post"""
+    ids = {x[2] for x in a[0]}
+    return (a[0] == [x for x in b[0] if x[2] in ids] and a[1:] == b[1:]
+            and all(x[2] >= 0x14C for x in b[0] if x[2] not in ids))
+
+
+check("ours applies the metadata exactly as stock: the same reads; on stock's ids the same posts in the same order and "
+      "the same store, fresh and after the walk; ours adds only its own ids to the fresh path's re-post",
+      all(metas["ours"][k] == v if k[2] == "read" else same_on_stock_ids(v, metas["ours"][k])
+          for k, v in metas["stock"].items()))
 
 s, o = runs["stock"], runs["ours"]
 ids = set(s["after_load"])
