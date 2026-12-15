@@ -1,4 +1,5 @@
 """Stock's load path under Unicorn, with the app's own code (blackbox#t-074; notes/re/x3-region-data-path.md §3).
+What it found, path by path: notes/re/x9-load-and-preset-paths.md.
 
 Runs the pad load FUN_080A0AC8 and the 0xE handler FUN_080A121C for real, on the stock image AND on ours (our two
 hooks inside the load: sel_clear at 0x080A0B6C, the empty-pad defaults at 0x080A0CBA), on a pad store built by
