@@ -20,11 +20,15 @@ Then the 0x1B metadata apply FUN_0809D998, real, on a meta the real reader parse
 after it, whole file or short copy), through a model of the loader slot as FUN_080741D0 leaves it (its slot read
 FUN_08071280 and meta copy FUN_0807744C real): after a pad load (fresh) and after the preset walk (not fresh).
 
-What this is looking for is F-n's shape (blackbox#t-026): a pad that shows its file and stays silent. NOT run yet: the
+Then the first launch after a boot: the card's settings reply (0x080A2B62) hands the app FUN_0809E518, real, which
+re-posts the settings store and calls LoadBank FUN_0809E218, real, with the saved preset's index; it runs up to the
+preset request FUN_08090B78 (recorded). From there the card's part is a preset load's, and its reply reaches the same
+walk (both replies call it at 0x080A2A90): the boot IS a preset load, and section 5 is its pad side.
+
+What this is looking for is F-n's shape (blackbox#t-026): a pad that shows its file and stays silent. NOT run: the
 loader task FUN_080741D0 itself (its frame count, data size / block align, is x3 section 3's static read, done here in
-Python; its slot is modelled), the walk past the pads (the multisample entries, FUN_0809B044), the first launch after
-a boot (mapped, not run: the card's settings reply 0x080A2B62 -> FUN_0809E518 -> LoadBank -> the same preset reply and
-walk), and the unit.
+Python; its slot is modelled), the card task's preset read between the request and the reply (x6 section 5), the walk
+past the pads (the multisample entries, FUN_0809B044), and the unit.
 """
 import struct
 import sys
@@ -503,6 +507,91 @@ check("ours applies the metadata exactly as stock: the same reads; on stock's id
       "the same store, fresh and after the walk; ours adds only its own ids to the fresh path's re-post",
       all(metas["ours"][k] == v if k[2] == "read" else same_on_stock_ids(v, metas["ours"][k])
           for k, v in metas["stock"].items()))
+
+# --- 7. the first launch after a boot: the card's settings reply (0x080A2B62) hands the app FUN_0809E518, run real
+# on a settings store at app+0x8C90 and the saved preset name at app+0x8CA0; it calls LoadBank FUN_0809E218, real, up
+# to the preset request FUN_08090B78 (recorded: from there the card's part is a preset load's, x6 §5, and its reply
+# is the one section 5's walk runs on). The engine ring FUN_08051738 is recorded, so LoadBank's engine messages show.
+BOOT, REQUEST, REMEMBER, AFTER = 0x0809E518, 0x08090B78, 0x08090CBC, 0x0809E0D0
+PSET = PROJECT                                   # 0x2401F508 is also the preset manager F (x6 §5)
+LIST, PENDING, SETTINGS, SAVED, STRS = PSET + 0x32C, PSET + 0x390, APP + 0x8C90, APP + 0x8CA0, 0x2407D000
+PRESETS = ("DRUMS A", "SYNTH B", "KEYS")
+
+
+def boot(image, saved, pending="", ready=1):
+    m = machine(image)
+    m.stub(0x08043DE4, value=0)                  # the log line
+    m.stub(0x0807125C, value=ready)              # the streamer's "free" (x6 §5: 0 = busy, LoadBank refuses)
+
+    def engine():                                # FUN_08051738(ring, msg): msg+0 the message, +8 the id, +0xC a word
+        msg = m.arg(1)
+        m.log.append(("engine", m.r8(msg), m.r32(msg + 8) & 0xFFFFFFFF, m.r32(msg + 0xC) & 0xFFFFFFFF))
+        m.ret(0)
+
+    def req():
+        m.log.append(("request", m.cstr(m.arg(1))))
+        m.ret(1)
+
+    m.stubs[0x08051738], m.stubs[REQUEST] = engine, req
+    m.stubs[REMEMBER] = lambda: (m.log.append(("remember", m.cstr(m.arg(1)))), m.ret(0))
+    m.stubs[AFTER] = lambda: (m.log.append(("after",)), m.ret(0))
+
+    def handle(at, s, buf):                      # a string handle: at -> buf -> the chars
+        m.uc.mem_write(buf, s.encode() + b"\0")
+        m.w32(at, buf)
+
+    handle(PENDING, pending, STRS)
+    handle(SAVED, saved, STRS + 0x40)
+    m.uc.mem_write(LIST, struct.pack("<IIIIB", len(PRESETS), len(PRESETS), 0, STRS + 0x100, 0))
+    for i, n in enumerate(PRESETS):
+        handle(STRS + 0x100 + 4 * i, n, STRS + 0x200 + 0x20 * i)
+        m.w32(STRS + 0x100 + 4 * i, STRS + 0x200 + 0x20 * i)
+    m.w32(SETTINGS + 4, ENTRIES)                 # the store FUN_080947EC walks: +4 entries {u16 id, u32 value}, +0xA count
+    m.uc.mem_write(SETTINGS + 0xA, struct.pack("<H", 2))
+    m.uc.mem_write(ENTRIES, struct.pack("<HHIHHI", 0x10, 0, 5, 0x20, 0, 7))
+    m.w32(APP + 0x8CBC, 0x55)
+    m.log.clear()
+    m.call(BOOT, APP)
+    return list(m.log)
+
+
+CASES = {"found": ("SYNTH B",), "empty": ("",), "gone": ("GONE",), "pending": ("SYNTH B", "KEYS"),
+         "busy": ("SYNTH B", "", 0)}
+boots = {name: {k: boot(image, *a) for k, a in CASES.items()} for name, image in (("stock", STOCK), ("ours", IMAGE))}
+for name, b in boots.items():
+    f = b["found"]
+    kinds = [x[0] for x in f]
+    check(f"{name}: at boot the settings reply first re-posts the settings store, code 0x400, flag 0, in order "
+          f"({[x for x in f if x[0] == 'post'][:2]})",
+          [x[1:] for x in f if x[0] == "post"][:2] == [(0x400, 0x10, 5, 0), (0x400, 0x20, 7, 0)], f[:3])
+    eng = [x for x in f if x[0] == "engine"]
+    resets = [x for x in eng if x[1] == 0x40]
+    check(f"{name}: ... then LoadBank with the saved name's index in the preset list (1, flag 0): the engine gets 0x36, "
+          f"0x32, then a cell reset 0x40 for each of the 16 pads, then the preset request names the saved preset; "
+          f"nothing remembered for settings.tml",
+          [x[1] for x in eng[:2]] == [0x36, 0x32] and len(resets) == 16
+          and sorted(x[2] & 0xFFFF for x in resets) == PAD_IDS and ("request", "SYNTH B") in f
+          and "remember" not in kinds and kinds.index("request") > max(i for i, k in enumerate(kinds) if k == "engine"),
+          (eng[:3], len(resets), [x for x in f if x[0] in ("request", "remember")]))
+    check(f"{name}: ... and no pad's file is touched there: no load request, no slot close, no slice clear - the pads "
+          f"load only in the walk after the card's reply, as a preset load's do (section 5)",
+          not [k for k in kinds if k in ("load", "close", "clear")], [k for k in kinds if k in ("load", "close", "clear")])
+    check(f"{name}: an empty saved name, or one gone from the list: LoadBank(app, 0, 1) - the first preset, "
+          f"'{PRESETS[0]}', requested and remembered",
+          all([x for x in b[k] if x[0] in ("request", "remember")][:1] == [("request", PRESETS[0])]
+              and "remember" in [x[0] for x in b[k]] for k in ("empty", "gone")),
+          {k: [x for x in b[k] if x[0] in ("request", "remember")] for k in ("empty", "gone")})
+    check(f"{name}: a load already pending, or the streamer busy, at that moment: LoadBank refuses - no request, no "
+          f"cell reset, the boot loads no preset at all (empty pads, not F-n's named and silent one)",
+          all(not [x for x in b[k] if x[0] in ("request", "engine")] for k in ("pending", "busy")),
+          {k: [x for x in b[k] if x[0] in ("request", "engine")][:3] for k in ("pending", "busy")})
+check("ours boots exactly as stock: the same settings posts on stock's ids, the same engine messages, request and "
+      "remember, in the same order, in every case",
+      all([x for x in boots["stock"][k] if x[0] != "post"] == [x for x in boots["ours"][k] if x[0] != "post"]
+          and [x for x in boots["stock"][k] if x[0] == "post"]
+          == [x for x in boots["ours"][k] if x[0] == "post" and x[2] in {y[2] for y in boots["stock"][k] if y[0] == "post"}]
+          for k in CASES), {k: (boots["stock"][k][:6], boots["ours"][k][:6]) for k in CASES})
+
 
 s, o = runs["stock"], runs["ours"]
 ids = set(s["after_load"])
