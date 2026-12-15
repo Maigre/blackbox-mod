@@ -12,16 +12,21 @@ Then stock's WAV header reader FUN_08076AF4 runs for real against a model of the
 stubbed to serve a file, as test_b2load.py's card does; the FIL's size +0x10 and position +0x38 kept current), on a
 whole file and on short copies of it.
 
+Then a preset load's own path: the card task's reply "preset loaded" reaches the app pass FUN_080A2258, which calls the
+cell walk FUN_0809CB4C (at 0x080A2A92). Its part over the 16 pads runs real (stopped at 0x0809CC84, where it leaves
+them), on 16 stores built as above, then the 0xE handler on a pad the walk loaded.
+
 What this is looking for is F-n's shape (blackbox#t-026): a pad that shows its file and stays silent. NOT run yet: the
 loader task FUN_080741D0 itself (its frame count, data size / block align, is x3 section 3's static read, done here in
-Python), the 0x1B metadata apply, a preset load's walk over the cells, and the unit.
+Python), the 0x1B metadata apply, the walk past the pads (the multisample entries, FUN_0809B044), the first launch
+after a boot, and the unit.
 """
 import struct
 import sys
 
-from unicorn.arm_const import UC_ARM_REG_SP
+from unicorn.arm_const import UC_ARM_REG_PC, UC_ARM_REG_SP
 
-from emu import Emu
+from emu import RET, Emu
 
 IMAGE = "out/solo+slice+duck+chord+cond+filter+cpu+od+comp+seqfix+fx2+munchi+master+fault+cave/BLACKBOX.bin"
 STOCK = "firmware/BLACKBOX-3.1.9.bin"
@@ -262,6 +267,117 @@ for name, image in (("stock", STOCK), ("ours", IMAGE)):
           f"{n} where the card holds 10000 frames: the pad shows its file, plays a first chunk and then nothing, as F-n did "
           f"on 21/10", (f[0x90], f[0x92]) == (50000, 50000) and len(cuts["40000 B of audio"]) - 0x2C == 10000 * 4,
           {hex(k): f.get(k) for k in (0x90, 0x92)})
+
+# --- 5. the preset path: the cell walk FUN_0809CB4C after the card's "preset loaded" reply, its 16 pads run real
+WALK, WALK_END = 0x0809CB4C, 0x0809CC84         # WALK_END: the walk leaves the pads for the other cells
+NAMED = {(0, 0): "KICK.WAV", (ROW, COL): "RC000032.WAV", (3, 3): "MULTI.WAV"}
+MULTI = (3, 3)                                   # 0xEA set: a multisample pad, loaded later by FUN_0809B044
+PAD_IDS = sorted(r << 8 | c for r in range(4) for c in range(4))
+
+
+def bank(m):
+    """The 16 pad stores as a preset load leaves them (FUN_08093F20, then the CLIP values); three pads name a file."""
+    m.heap[0] = ENTRIES
+    m.uc.mem_write(TYPE, bytes([3]))
+    m.uc.mem_write(RECS, bytes(4 * 0x78))
+    for r in range(4):
+        for c in range(4):
+            s = PADS + r * 0xF0 + c * 0x30
+            m.uc.mem_write(s, bytes(0x30))
+            m.call(STORE_NEW, s, TYPE)
+            m.w32(s, STORE_VT)
+            m.uc.mem_write(s + 8, bytes([3]))
+            for k, v in CLIP.items():
+                m.call(STORE_SET, s, k, v)
+            if (r, c) == MULTI:
+                m.call(STORE_SET, s, 0xEA, 1)
+            m.uc.mem_write(NAME + 0x20 * (r * 4 + c), NAMED.get((r, c), "").encode() + b"\0")
+            m.w32(s + 0x18, NAME + 0x20 * (r * 4 + c))
+    m.w32(PROJECT + 0x394, FOLDER)
+    m.uc.mem_write(FOLDER, b"/Presets/SYNTH B\0")
+    m.log.clear()
+
+
+def walk_machine(image):
+    m = machine(image)
+    m.stub(0x08043DE4, value=0)                  # the walk's log line
+
+    def load_req():                              # as machine()'s, each record its own asset id: the 0xE finds its pad
+        sp = m.uc.reg_read(UC_ARM_REG_SP)
+        rec = m.r32(sp + 4) & 0xFFFFFFFF
+        m.log.append(("load", m.arg(1) & 0xFFFF, m.cstr(m.arg(2)), m.r32(sp), rec))
+        m.w32(rec, ASSET if rec == RECS + ROW * 0x78 + COL * 0x18 else 0x40 + (rec - RECS) // 0x18)
+        m.ret(0)
+
+    m.stubs[0x0804C310] = load_req
+    m.stubs[WALK_END] = lambda: m.uc.reg_write(UC_ARM_REG_PC, RET | 1)
+    return m
+
+
+walks = {}
+for name, image in (("stock", STOCK), ("ours", IMAGE)):
+    w = walks[name] = {}
+    for n in (50000, 0):
+        m = walk_machine(image)
+        bank(m)
+        m.call(WALK, APP)
+        if n:
+            w["walk"], w["fresh"] = list(m.log), fresh(m)
+        w[n] = frames(m, n)
+        w[n, "after"] = entries(m)
+        w[n, "len20"] = m.r32(store_of() + 0x20)
+    for case in ("length 0", "fresh 1"):        # which of the two the 0xE handler's switch is
+        m = walk_machine(image)
+        bank(m)
+        m.call(WALK, APP)
+        if case == "length 0":
+            m.call(STORE_SET, store_of(), 0x90, 0)
+        else:
+            m.uc.mem_write(RECS + ROW * 0x78 + COL * 0x18 + 0xE, b"\1")
+        frames(m, 50000)
+        w[case] = entries(m)
+
+for name, w in walks.items():
+    log = w["walk"]
+    loads = [x for x in log if x[0] == "load"]
+    check(f"{name}: the preset walk queues a load request for each named pad but the multisample one, flag 1, its own "
+          f"record, the path as the store holds it; the empty and multisample pads get none ({[x[1:3] for x in loads]})",
+          [x[1:4] for x in loads] == [(0x000, "KICK.WAV", 1), (PAD_ID, "RC000032.WAV", 1)]
+          and loads[1][4] == RECS + ROW * 0x78 + COL * 0x18, loads)
+    check(f"{name}: ... and re-posts all 16 pads", sorted({x[1] for x in log if x[0] == "post"}) == PAD_IDS,
+          sorted({x[1] for x in log if x[0] == "post"}))
+    mine = [x[0] for x in log if x[1] == PAD_ID and x[0] in ("load", "clear", "close", "post")]
+    posted = {x[2]: x[3] for x in log if x[0] == "post" and x[1] == PAD_ID}
+    check(f"{name}: ... on the pad, the load request, then the re-post (the store, then its slice-list clear): no slot close, "
+          f"the fresh byte stays {w['fresh']}, Length not zeroed: Start 100 / Length 96000 / Loop 24000..72000 sent as the preset saved them",
+          mine == ["load"] + ["post"] * (len(mine) - 2) + ["clear"] and len(mine) > 2 and w["fresh"] == 0
+          and [posted.get(k) for k in LOOP_IDS[1:]] == [100, 96000, 24000, 72000], (mine[:4], w["fresh"], posted))
+    f, fp = w[50000, "after"], [(x[1], x[2], x[3], x[4]) for x in w[50000] if x[0] == "post"]
+    check(f"{name}: 0xE with 50000 frames on that pad (a file shorter than the saved Length): only the store's file length "
+          f"+0x20 := 50000; Start, Length 96000, Loop Start, Loop End 72000 stay as saved and are posted again, flag 0: "
+          f"nothing holds them to the file ({fp[:4]})",
+          (f[0x8F], f[0x90], f[0x91], f[0x92]) == (100, 96000, 24000, 72000) and w[50000, "len20"] == 50000
+          and fp[:4] == [(PAD_ID, 0x8F, 100, 0), (PAD_ID, 0x90, 96000, 0), (PAD_ID, 0x91, 24000, 0),
+                         (PAD_ID, 0x92, 72000, 0)], (f, w[50000, "len20"], fp[:4]))
+    check(f"{name}: ... the 0xE handler's switch is the store's Length, not the fresh byte: Length set to 0 after the walk, "
+          f"the same 0xE gives Length := Loop End := 50000; the fresh byte set to 1 with the saved Length, nothing moves "
+          f"(the pad load zeroes Length, the walk keeps it)",
+          (w["length 0"][0x90], w["length 0"][0x92]) == (50000, 50000)
+          and (w["fresh 1"][0x90], w["fresh 1"][0x92]) == (96000, 72000), (w["length 0"], w["fresh 1"]))
+    z = w[0, "after"]
+    check(f"{name}: 0xE with 0 frames (a failed header read) after a preset load: nothing posted, nothing changes, +0x20 "
+          f"0: the pad keeps its file name and the saved lengths and the engine has no audio for it - F-n's shape on "
+          f"the preset path", (z[0x90], z[0x92]) == (96000, 72000) and w[0, "len20"] == 0
+          and not [x for x in w[0] if x[0] == "post"], (z, w[0, "len20"], w[0][:3]))
+
+sw, ow = walks["stock"], walks["ours"]
+stock_ids = set(sw[50000, "after"])
+check(f"ours walks the preset's pads exactly as stock: the same load requests and order on every pad, the same posts on "
+      f"stock's ids, the same 0xE outcome",
+      [x for x in sw["walk"] if x[0] != "post"] == [x for x in ow["walk"] if x[0] != "post"]
+      and [x for x in sw["walk"] if x[0] == "post"] == [x for x in ow["walk"] if x[0] == "post" and x[2] in stock_ids]
+      and all({k: v for k, v in ow[n, "after"].items() if k in stock_ids} == sw[n, "after"]
+              and ow[n, "len20"] == sw[n, "len20"] for n in (50000, 0)))
 
 s, o = runs["stock"], runs["ours"]
 ids = set(s["after_load"])
